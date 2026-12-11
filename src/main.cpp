@@ -22,6 +22,12 @@
 #include <mfapi.h>
 #include <mfmediaengine.h>
 #include <dxgiformat.h>
+#include <dwmapi.h>
+#include <shlobj.h>
+#include <knownfolders.h>
+
+#include "capture.h"
+#include "version.h"
 
 #include <algorithm>
 #include <cmath>
@@ -41,6 +47,8 @@
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
+#pragma comment(lib, "dwmapi.lib")
+#pragma comment(lib, "advapi32.lib")
 
 using Microsoft::WRL::ComPtr;
 namespace fs = std::filesystem;
@@ -56,8 +64,33 @@ constexpr UINT WM_APP_VIDEO_CLICK = WM_APP + 2;
 constexpr UINT WM_APP_VIDEO_DBLCLK = WM_APP + 3;
 constexpr UINT_PTR TIMER_GIF = 1;
 constexpr UINT_PTR TIMER_VIDEO_UI = 2;
+constexpr UINT_PTR TIMER_TOAST = 3;
+
+// Context menu commands
+enum : UINT {
+    ID_OPEN = 100,
+    ID_CAP_FULL, ID_CAP_ACTIVE, ID_CAP_WINDOW, ID_CAP_REGION, ID_CAP_FIXED, ID_CAP_CONTROL, ID_CAP_FREEHAND,
+    ID_CAP_REPEAT,
+    ID_OPT_CURSOR, ID_OPT_HIDE, ID_OPT_AUTOSAVE, ID_OPT_CLIPBOARD, ID_OPEN_FOLDER, ID_CHANGE_FOLDER,
+    ID_COPY, ID_SAVEAS, ID_FULLSCREEN, ID_HELP, ID_HOME, ID_ABOUT,
+    ID_DELAY_BASE = 200,   // + index into kDelays
+    ID_FIXED_BASE = 220,   // + index into kFixedSizes
+};
+
+static const int kDelays[] = { 0, 3, 5, 10 };
+static const SIZE kFixedSizes[] = { { 320, 240 }, { 640, 480 }, { 800, 600 }, { 1024, 768 }, { 1280, 720 }, { 1920, 1080 } };
 
 enum class MediaKind { None, Image, Gif, Video };
+
+struct Settings {
+    int delaySec = 0;
+    bool hideWindow = true;
+    bool autoSave = true;
+    bool copyClipboard = true;
+    bool includeCursor = false;
+    int fixedW = 640, fixedH = 480;
+    std::wstring saveFolder;
+};
 
 struct GifFrameInfo {
     UINT left = 0, top = 0, width = 0, height = 0;
@@ -154,6 +187,13 @@ struct App {
     // Fullscreen
     bool fullscreen = false;
     WINDOWPLACEMENT prevPlacement{ sizeof(WINDOWPLACEMENT) };
+
+    // Capture
+    Settings set;
+    bool capturing = false;
+    bool unsaved = false;            // showing a capture that has not been saved to a file
+    capture::LastCapture lastCap;
+    std::wstring toast;
 };
 
 static App g;
@@ -236,6 +276,12 @@ static void Invalidate() { InvalidateRect(g.hwnd, nullptr, FALSE); }
 // ---------------------------------------------------------------------------
 static void UpdateTitle() {
     std::wstring t;
+    if (g.unsaved && g.kind == MediaKind::Image) {
+        t = L"캡처 (저장 안 됨)  " + std::to_wstring(g.imgW) + L"x" + std::to_wstring(g.imgH) + L"  " +
+            std::to_wstring(static_cast<int>(std::lround(g.scale * 100))) + L"% - " + kAppName;
+        SetWindowTextW(g.hwnd, t.c_str());
+        return;
+    }
     if (g.fileIndex >= 0 && g.fileIndex < static_cast<int>(g.files.size())) {
         t = fs::path(g.files[g.fileIndex]).filename().wstring();
         t += L"  (" + std::to_wstring(g.fileIndex + 1) + L"/" + std::to_wstring(g.files.size()) + L")";
@@ -601,6 +647,7 @@ static void CloseMedia() {
     g.dragging = false;
     g.kind = MediaKind::None;
     g.errorText.clear();
+    g.unsaved = false;
 }
 
 static void LoadCurrent() {
@@ -811,6 +858,8 @@ static const wchar_t* kHelpText =
     L"GIF 프레임 이동  ,  /  .\n"
     L"동영상 탐색  ← / → (5초)  ·  볼륨  ↑ / ↓ · 휠  ·  음소거  M\n"
     L"전체 화면  F · 더블클릭  ·  나가기  Esc\n"
+    L"화면 캡처  PrtSc 전체 · Alt+PrtSc 활성 창 · Shift+PrtSc 영역\n"
+    L"클립보드 복사  Ctrl+C  ·  저장  Ctrl+S  ·  처음 화면  Ctrl+N  ·  메뉴  우클릭\n"
     L"도움말  F1";
 
 static void DrawImage() {
@@ -887,7 +936,7 @@ static void DrawWelcome() {
     float w = static_cast<float>(rc.right), h = static_cast<float>(rc.bottom);
     float top = h / 2 - 190 * g.dpi;
     DrawLabel(L"BeetleView", g.fontTitle.Get(), D2D1::RectF(0, top, w, top + 50 * g.dpi), D2D1::ColorF(0x3FB950));
-    DrawLabel(L"이미지 · GIF · 동영상 뷰어", g.fontCenter.Get(),
+    DrawLabel(L"이미지 · GIF · 동영상 뷰어 · 화면 캡처     v" BEETLEVIEW_VERSION_WSTRING, g.fontCenter.Get(),
         D2D1::RectF(0, top + 50 * g.dpi, w, top + 80 * g.dpi), D2D1::ColorF(0xAAAAAA));
     DrawLabel(kHelpText, g.fontCenter.Get(), D2D1::RectF(0, top + 90 * g.dpi, w, top + 380 * g.dpi), D2D1::ColorF(0xCCCCCC));
 }
@@ -900,6 +949,539 @@ static void DrawHelpOverlay() {
     g.brush->SetColor(D2D1::ColorF(0, 0, 0, 0.8f));
     g.rt->FillRoundedRectangle(D2D1::RoundedRect(r, 10 * g.dpi, 10 * g.dpi), g.brush.Get());
     DrawLabel(kHelpText, g.fontCenter.Get(), r, D2D1::ColorF(0xEEEEEE));
+}
+
+// ---------------------------------------------------------------------------
+// Settings (HKCU\Software\BeetleView)
+// ---------------------------------------------------------------------------
+static const wchar_t* kRegKey = L"Software\\BeetleView";
+
+static DWORD RegReadDword(const wchar_t* name, DWORD def) {
+    DWORD v = 0, size = sizeof(v);
+    if (RegGetValueW(HKEY_CURRENT_USER, kRegKey, name, RRF_RT_REG_DWORD, nullptr, &v, &size) == ERROR_SUCCESS) return v;
+    return def;
+}
+
+static std::wstring RegReadString(const wchar_t* name) {
+    DWORD size = 0;
+    if (RegGetValueW(HKEY_CURRENT_USER, kRegKey, name, RRF_RT_REG_SZ, nullptr, nullptr, &size) != ERROR_SUCCESS ||
+        size < sizeof(wchar_t))
+        return {};
+    std::wstring s(size / sizeof(wchar_t), L'\0');
+    if (RegGetValueW(HKEY_CURRENT_USER, kRegKey, name, RRF_RT_REG_SZ, nullptr, s.data(), &size) != ERROR_SUCCESS) return {};
+    s.resize(wcslen(s.c_str()));
+    return s;
+}
+
+static void RegWriteDword(const wchar_t* name, DWORD v) {
+    RegSetKeyValueW(HKEY_CURRENT_USER, kRegKey, name, REG_DWORD, &v, sizeof(v));
+}
+
+static void RegWriteString(const wchar_t* name, const std::wstring& s) {
+    RegSetKeyValueW(HKEY_CURRENT_USER, kRegKey, name, REG_SZ, s.c_str(), static_cast<DWORD>((s.size() + 1) * sizeof(wchar_t)));
+}
+
+static std::wstring DefaultCaptureFolder() {
+    std::wstring dir;
+    PWSTR p = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Pictures, 0, nullptr, &p))) dir = p;
+    CoTaskMemFree(p);
+    if (dir.empty()) dir = L".";
+    return dir + L"\\BeetleView";
+}
+
+static void LoadSettings() {
+    Settings& s = g.set;
+    s.delaySec = static_cast<int>(RegReadDword(L"CaptureDelay", 0));
+    s.hideWindow = RegReadDword(L"HideBeforeCapture", 1) != 0;
+    s.autoSave = RegReadDword(L"AutoSave", 1) != 0;
+    s.copyClipboard = RegReadDword(L"CopyToClipboard", 1) != 0;
+    s.includeCursor = RegReadDword(L"IncludeCursor", 0) != 0;
+    s.fixedW = std::clamp(static_cast<int>(RegReadDword(L"FixedWidth", 640)), 16, 16384);
+    s.fixedH = std::clamp(static_cast<int>(RegReadDword(L"FixedHeight", 480)), 16, 16384);
+    s.saveFolder = RegReadString(L"SaveFolder");
+    if (s.saveFolder.empty()) s.saveFolder = DefaultCaptureFolder();
+}
+
+static void SaveSettings() {
+    const Settings& s = g.set;
+    RegWriteDword(L"CaptureDelay", static_cast<DWORD>(s.delaySec));
+    RegWriteDword(L"HideBeforeCapture", s.hideWindow);
+    RegWriteDword(L"AutoSave", s.autoSave);
+    RegWriteDword(L"CopyToClipboard", s.copyClipboard);
+    RegWriteDword(L"IncludeCursor", s.includeCursor);
+    RegWriteDword(L"FixedWidth", static_cast<DWORD>(s.fixedW));
+    RegWriteDword(L"FixedHeight", static_cast<DWORD>(s.fixedH));
+    RegWriteString(L"SaveFolder", s.saveFolder);
+}
+
+// ---------------------------------------------------------------------------
+// Toast notification (bottom of the window)
+// ---------------------------------------------------------------------------
+static void ShowToast(const std::wstring& text) {
+    g.toast = text;
+    SetTimer(g.hwnd, TIMER_TOAST, 4000, nullptr);
+    Invalidate();
+}
+
+static void DrawToast() {
+    if (g.toast.empty()) return;
+    RECT rc = ClientRect();
+    float maxW = std::max(100.0f, rc.right - 60 * g.dpi);
+    ComPtr<IDWriteTextLayout> layout;
+    if (FAILED(g.dwrite->CreateTextLayout(g.toast.c_str(), static_cast<UINT32>(g.toast.size()), g.fontUi.Get(), maxW,
+            400 * g.dpi, &layout)))
+        return;
+    DWRITE_TEXT_METRICS m{};
+    layout->GetMetrics(&m);
+    float pad = 10 * g.dpi;
+    float w = m.width + pad * 2, h = m.height + pad * 2;
+    float bottom = rc.bottom - 20 * g.dpi - (g.kind == MediaKind::Video ? BarHeight() : 0);
+    D2D1_RECT_F r = D2D1::RectF((rc.right - w) / 2, bottom - h, (rc.right + w) / 2, bottom);
+    g.brush->SetColor(D2D1::ColorF(0, 0, 0, 0.8f));
+    g.rt->FillRoundedRectangle(D2D1::RoundedRect(r, 8 * g.dpi, 8 * g.dpi), g.brush.Get());
+    g.brush->SetColor(D2D1::ColorF(0xF0F0F0));
+    g.rt->DrawTextLayout(D2D1::Point2F(r.left + pad, r.top + pad), layout.Get(), g.brush.Get());
+}
+
+// ---------------------------------------------------------------------------
+// Image saving / clipboard
+// ---------------------------------------------------------------------------
+static GUID ContainerForPath(const std::wstring& path) {
+    std::wstring ext = ToLower(fs::path(path).extension().wstring());
+    if (ext == L".jpg" || ext == L".jpeg") return GUID_ContainerFormatJpeg;
+    if (ext == L".bmp") return GUID_ContainerFormatBmp;
+    return GUID_ContainerFormatPng;
+}
+
+static HRESULT EncodeImage(IWICBitmapSource* src, IStream* stream, const GUID& container) {
+    ComPtr<IWICBitmapEncoder> enc;
+    HR(g.wic->CreateEncoder(container, nullptr, &enc));
+    HR(enc->Initialize(stream, WICBitmapEncoderNoCache));
+    ComPtr<IWICBitmapFrameEncode> frame;
+    ComPtr<IPropertyBag2> props;
+    HR(enc->CreateNewFrame(&frame, &props));
+    if (container == GUID_ContainerFormatJpeg && props) {
+        PROPBAG2 opt{};
+        opt.pstrName = const_cast<LPOLESTR>(L"ImageQuality");
+        VARIANT v;
+        VariantInit(&v);
+        v.vt = VT_R4;
+        v.fltVal = 0.95f;
+        props->Write(1, &opt, &v);
+    }
+    HR(frame->Initialize(props.Get()));
+    UINT w = 0, h = 0;
+    HR(src->GetSize(&w, &h));
+    HR(frame->SetSize(w, h));
+    WICPixelFormatGUID fmt = (container == GUID_ContainerFormatPng) ? GUID_WICPixelFormat32bppBGRA : GUID_WICPixelFormat24bppBGR;
+    HR(frame->SetPixelFormat(&fmt));
+    ComPtr<IWICFormatConverter> conv;
+    HR(g.wic->CreateFormatConverter(&conv));
+    HR(conv->Initialize(src, fmt, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom));
+    HR(frame->WriteSource(conv.Get(), nullptr));
+    HR(frame->Commit());
+    return enc->Commit();
+}
+
+static HRESULT SaveImageFile(IWICBitmapSource* src, const std::wstring& path) {
+    ComPtr<IWICStream> stream;
+    HR(g.wic->CreateStream(&stream));
+    HR(stream->InitializeFromFilename(path.c_str(), GENERIC_WRITE));
+    HRESULT hr = EncodeImage(src, stream.Get(), ContainerForPath(path));
+    stream.Reset();
+    if (FAILED(hr)) DeleteFileW(path.c_str());
+    return hr;
+}
+
+// Puts the image on the clipboard as CF_DIB (for most apps) and PNG (keeps transparency).
+static HRESULT CopyImageToClipboard(IWICBitmapSource* src) {
+    UINT w = 0, h = 0;
+    HR(src->GetSize(&w, &h));
+    ComPtr<IWICFormatConverter> conv;
+    HR(g.wic->CreateFormatConverter(&conv));
+    HR(conv->Initialize(src, GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom));
+    const size_t stride = static_cast<size_t>(w) * 4;
+    std::vector<BYTE> px(stride * h);
+    HR(conv->CopyPixels(nullptr, static_cast<UINT>(stride), static_cast<UINT>(px.size()), px.data()));
+
+    HGLOBAL dib = GlobalAlloc(GMEM_MOVEABLE, sizeof(BITMAPINFOHEADER) + px.size());
+    if (!dib) return E_OUTOFMEMORY;
+    auto* hdr = static_cast<BITMAPINFOHEADER*>(GlobalLock(dib));
+    *hdr = {};
+    hdr->biSize = sizeof(BITMAPINFOHEADER);
+    hdr->biWidth = static_cast<LONG>(w);
+    hdr->biHeight = static_cast<LONG>(h);  // bottom-up
+    hdr->biPlanes = 1;
+    hdr->biBitCount = 32;
+    hdr->biCompression = BI_RGB;
+    hdr->biSizeImage = static_cast<DWORD>(px.size());
+    BYTE* dst = reinterpret_cast<BYTE*>(hdr + 1);
+    for (UINT y = 0; y < h; ++y) memcpy(dst + (h - 1 - y) * stride, px.data() + y * stride, stride);
+    GlobalUnlock(dib);
+
+    HGLOBAL png = nullptr;
+    ComPtr<IStream> stream;
+    if (SUCCEEDED(CreateStreamOnHGlobal(nullptr, FALSE, &stream))) {
+        HGLOBAL mem = nullptr;
+        GetHGlobalFromStream(stream.Get(), &mem);
+        if (SUCCEEDED(EncodeImage(src, stream.Get(), GUID_ContainerFormatPng))) png = mem;
+        else if (mem) GlobalFree(mem);
+        stream.Reset();
+    }
+
+    if (!OpenClipboard(g.hwnd)) {
+        GlobalFree(dib);
+        if (png) GlobalFree(png);
+        return HRESULT_FROM_WIN32(GetLastError());
+    }
+    EmptyClipboard();
+    if (!SetClipboardData(CF_DIB, dib)) GlobalFree(dib);
+    if (png && !SetClipboardData(RegisterClipboardFormatW(L"PNG"), png)) GlobalFree(png);
+    CloseClipboard();
+    return S_OK;
+}
+
+// The still image currently on screen (static image or current GIF frame).
+static bool CurrentImageSource(ComPtr<IWICBitmapSource>& out) {
+    if (!g.errorText.empty()) return false;
+    if (g.kind == MediaKind::Image && g.image) {
+        out = g.image;
+        return true;
+    }
+    if (g.kind == MediaKind::Gif && !g.canvas.empty()) {
+        ComPtr<IWICBitmap> bmp;
+        if (FAILED(g.wic->CreateBitmapFromMemory(g.imgW, g.imgH, GUID_WICPixelFormat32bppPBGRA, g.imgW * 4,
+                static_cast<UINT>(g.canvas.size() * 4), reinterpret_cast<BYTE*>(g.canvas.data()), &bmp)))
+            return false;
+        out = bmp;
+        return true;
+    }
+    return false;
+}
+
+static void CopyCurrentImage() {
+    ComPtr<IWICBitmapSource> src;
+    if (!CurrentImageSource(src)) {
+        ShowToast(L"복사할 이미지가 없습니다.");
+        return;
+    }
+    ShowToast(SUCCEEDED(CopyImageToClipboard(src.Get())) ? L"클립보드에 복사했습니다." : L"클립보드에 복사하지 못했습니다.");
+}
+
+static std::wstring TimestampName() {
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    wchar_t buf[64];
+    swprintf_s(buf, L"%04u-%02u-%02u %02u %02u %02u", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    return buf;
+}
+
+// New capture file path in the save folder, e.g. "2026-12-11 23 05 03.png" (" (2)" appended if taken).
+static std::wstring NewCapturePath() {
+    const std::wstring& dir = g.set.saveFolder;
+    SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
+    std::wstring base = TimestampName();
+    std::wstring p = dir + L"\\" + base + L".png";
+    for (int i = 2; GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES; ++i)
+        p = dir + L"\\" + base + L" (" + std::to_wstring(i) + L").png";
+    return p;
+}
+
+static void SaveAsDialog() {
+    ComPtr<IWICBitmapSource> src;
+    if (!CurrentImageSource(src)) {
+        ShowToast(L"저장할 이미지가 없습니다.");
+        return;
+    }
+    ComPtr<IFileSaveDialog> dlg;
+    if (FAILED(CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg)))) return;
+    COMDLG_FILTERSPEC filters[] = { { L"PNG", L"*.png" }, { L"JPEG", L"*.jpg;*.jpeg" }, { L"BMP", L"*.bmp" } };
+    dlg->SetFileTypes(ARRAYSIZE(filters), filters);
+    dlg->SetDefaultExtension(L"png");
+    dlg->SetTitle(L"BeetleView - 다른 이름으로 저장");
+    std::wstring name, folder;
+    if (g.unsaved || g.fileIndex < 0) {
+        name = TimestampName();
+        folder = g.set.saveFolder;
+    } else {
+        fs::path p(g.files[g.fileIndex]);
+        name = p.stem().wstring();
+        folder = p.parent_path().wstring();
+    }
+    dlg->SetFileName(name.c_str());
+    SHCreateDirectoryExW(nullptr, folder.c_str(), nullptr);
+    ComPtr<IShellItem> folderItem;
+    if (SUCCEEDED(SHCreateItemFromParsingName(folder.c_str(), nullptr, IID_PPV_ARGS(&folderItem))))
+        dlg->SetFolder(folderItem.Get());
+    if (FAILED(dlg->Show(g.hwnd))) return;
+    ComPtr<IShellItem> item;
+    PWSTR p = nullptr;
+    if (FAILED(dlg->GetResult(&item)) || FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &p))) return;
+    std::wstring path = p;
+    CoTaskMemFree(p);
+    if (SUCCEEDED(SaveImageFile(src.Get(), path))) {
+        if (g.unsaved) OpenPath(path);
+        ShowToast(L"저장했습니다: " + path);
+    } else {
+        ShowToast(L"저장하지 못했습니다: " + path);
+    }
+}
+
+static void ChangeSaveFolder() {
+    ComPtr<IFileOpenDialog> dlg;
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg)))) return;
+    DWORD flags = 0;
+    dlg->GetOptions(&flags);
+    dlg->SetOptions(flags | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
+    dlg->SetTitle(L"캡처 저장 폴더 선택");
+    ComPtr<IShellItem> cur;
+    SHCreateDirectoryExW(nullptr, g.set.saveFolder.c_str(), nullptr);
+    if (SUCCEEDED(SHCreateItemFromParsingName(g.set.saveFolder.c_str(), nullptr, IID_PPV_ARGS(&cur))))
+        dlg->SetFolder(cur.Get());
+    if (FAILED(dlg->Show(g.hwnd))) return;
+    ComPtr<IShellItem> item;
+    PWSTR p = nullptr;
+    if (FAILED(dlg->GetResult(&item)) || FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &p))) return;
+    g.set.saveFolder = p;
+    CoTaskMemFree(p);
+    SaveSettings();
+    ShowToast(L"캡처 저장 폴더: " + g.set.saveFolder);
+}
+
+// ---------------------------------------------------------------------------
+// Screen capture
+// ---------------------------------------------------------------------------
+struct HotkeyDef {
+    int id;
+    UINT mods;
+    capture::Mode mode;
+    const wchar_t* name;
+};
+
+// Same defaults as PicPick.
+static const HotkeyDef kHotkeys[] = {
+    { 1, 0, capture::Mode::FullScreen, L"PrtSc" },
+    { 2, MOD_ALT, capture::Mode::ActiveWindow, L"Alt+PrtSc" },
+    { 3, MOD_SHIFT, capture::Mode::Region, L"Shift+PrtSc" },
+    { 4, MOD_CONTROL | MOD_SHIFT, capture::Mode::FixedRegion, L"Ctrl+Shift+PrtSc" },
+    { 5, MOD_CONTROL, capture::Mode::Control, L"Ctrl+PrtSc" },
+    { 6, MOD_CONTROL | MOD_SHIFT | MOD_ALT, capture::Mode::Freehand, L"Ctrl+Shift+Alt+PrtSc" },
+};
+
+static void RegisterCaptureHotkeys() {
+    std::wstring failed;
+    for (const auto& h : kHotkeys) {
+        if (!RegisterHotKey(g.hwnd, h.id, h.mods | MOD_NOREPEAT, VK_SNAPSHOT)) {
+            if (!failed.empty()) failed += L", ";
+            failed += h.name;
+        }
+    }
+    if (!failed.empty())
+        ShowToast(L"다른 프로그램이 사용 중이라 캡처 단축키를 등록하지 못했습니다: " + failed + L"\n(우클릭 메뉴의 '화면 캡처'는 사용할 수 있습니다)");
+}
+
+static void UnregisterCaptureHotkeys() {
+    for (const auto& h : kHotkeys) UnregisterHotKey(g.hwnd, h.id);
+}
+
+// Waits while keeping the UI responsive.
+static void PumpFor(DWORD ms) {
+    const ULONGLONG end = GetTickCount64() + ms;
+    for (;;) {
+        ULONGLONG now = GetTickCount64();
+        if (now >= end) break;
+        MsgWaitForMultipleObjects(0, nullptr, FALSE, static_cast<DWORD>(end - now), QS_ALLINPUT);
+        MSG m;
+        while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
+            if (m.message == WM_QUIT) {
+                PostQuitMessage(static_cast<int>(m.wParam));
+                return;
+            }
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+    }
+}
+
+// Shows a capture that only exists in memory.
+static void ShowUnsavedImage(const ComPtr<IWICBitmap>& bmp) {
+    CloseMedia();
+    g.kind = MediaKind::Image;
+    g.image = bmp;
+    bmp->GetSize(&g.imgW, &g.imgH);
+    g.fileIndex = -1;
+    g.unsaved = true;
+    FitView();
+    UpdateTitle();
+    Invalidate();
+}
+
+static void HandleCaptureResult(capture::Image& img) {
+    ComPtr<IWICBitmap> bmp;
+    if (FAILED(g.wic->CreateBitmapFromMemory(img.width, img.height, GUID_WICPixelFormat32bppPBGRA, img.width * 4,
+            static_cast<UINT>(img.pixels.size() * 4), reinterpret_cast<BYTE*>(img.pixels.data()), &bmp))) {
+        ShowToast(L"캡처 이미지를 만들지 못했습니다.");
+        return;
+    }
+    std::wstring msg = std::to_wstring(img.width) + L" × " + std::to_wstring(img.height) + L" 캡처";
+    if (g.set.copyClipboard && SUCCEEDED(CopyImageToClipboard(bmp.Get()))) msg += L" · 클립보드에 복사됨";
+    if (g.set.autoSave) {
+        std::wstring path = NewCapturePath();
+        if (SUCCEEDED(SaveImageFile(bmp.Get(), path))) {
+            OpenPath(path);
+            msg += L"\n저장: " + path;
+        } else {
+            ShowUnsavedImage(bmp);
+            msg += L"\n저장하지 못했습니다: " + path;
+        }
+    } else {
+        ShowUnsavedImage(bmp);
+        msg += L" · Ctrl+S로 저장";
+    }
+    ShowToast(msg);
+}
+
+static void DoCapture(capture::Mode mode, bool repeat) {
+    if (g.capturing) return;
+    if (repeat && !g.lastCap.valid) {
+        ShowToast(L"반복할 이전 캡처가 없습니다.");
+        return;
+    }
+    g.capturing = true;
+    const bool wasShown = IsWindowVisible(g.hwnd) && !IsIconic(g.hwnd);
+    const bool hide = g.set.hideWindow && wasShown;
+    if (hide) ShowWindow(g.hwnd, SW_HIDE);
+    // Short pause so menus / our window are gone from the screen, plus the optional delay.
+    PumpFor(150 + static_cast<DWORD>(g.set.delaySec) * 1000);
+
+    capture::Options opt;
+    opt.includeCursor = g.set.includeCursor;
+    opt.fixedW = g.set.fixedW;
+    opt.fixedH = g.set.fixedH;
+    capture::Image img;
+    bool ok = repeat ? capture::Repeat(g.lastCap, opt, img) : capture::Run(mode, opt, img, g.lastCap);
+
+    if (hide || (ok && !wasShown)) ShowWindow(g.hwnd, IsIconic(g.hwnd) ? SW_RESTORE : SW_SHOW);
+    if (hide || ok) SetForegroundWindow(g.hwnd);
+    if (ok) HandleCaptureResult(img);
+    g.capturing = false;
+}
+
+// ---------------------------------------------------------------------------
+// Context menu
+// ---------------------------------------------------------------------------
+static void ShowContextMenu(POINT pt) {
+    HMENU menu = CreatePopupMenu(), cap = CreatePopupMenu(), opt = CreatePopupMenu();
+    HMENU delay = CreatePopupMenu(), fixed = CreatePopupMenu();
+
+    AppendMenuW(cap, MF_STRING, ID_CAP_FULL, L"전체 화면\tPrtSc");
+    AppendMenuW(cap, MF_STRING, ID_CAP_ACTIVE, L"활성 창\tAlt+PrtSc");
+    AppendMenuW(cap, MF_STRING, ID_CAP_WINDOW, L"창 선택");
+    AppendMenuW(cap, MF_STRING, ID_CAP_REGION, L"영역\tShift+PrtSc");
+    AppendMenuW(cap, MF_STRING, ID_CAP_FIXED, L"고정 영역\tCtrl+Shift+PrtSc");
+    AppendMenuW(cap, MF_STRING, ID_CAP_CONTROL, L"창 컨트롤\tCtrl+PrtSc");
+    AppendMenuW(cap, MF_STRING, ID_CAP_FREEHAND, L"자유형\tCtrl+Shift+Alt+PrtSc");
+    AppendMenuW(cap, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(cap, MF_STRING | (g.lastCap.valid ? 0 : MF_GRAYED), ID_CAP_REPEAT, L"마지막 캡처 반복");
+
+    for (int i = 0; i < static_cast<int>(ARRAYSIZE(kDelays)); ++i) {
+        std::wstring s = kDelays[i] ? std::to_wstring(kDelays[i]) + L"초" : L"없음";
+        AppendMenuW(delay, MF_STRING | (g.set.delaySec == kDelays[i] ? MF_CHECKED : 0), ID_DELAY_BASE + i, s.c_str());
+    }
+    for (int i = 0; i < static_cast<int>(ARRAYSIZE(kFixedSizes)); ++i) {
+        const SIZE& sz = kFixedSizes[i];
+        std::wstring s = std::to_wstring(sz.cx) + L" × " + std::to_wstring(sz.cy);
+        bool on = g.set.fixedW == sz.cx && g.set.fixedH == sz.cy;
+        AppendMenuW(fixed, MF_STRING | (on ? MF_CHECKED : 0), ID_FIXED_BASE + i, s.c_str());
+    }
+    AppendMenuW(opt, MF_POPUP, reinterpret_cast<UINT_PTR>(delay), L"지연 시간");
+    AppendMenuW(opt, MF_POPUP, reinterpret_cast<UINT_PTR>(fixed), L"고정 영역 크기");
+    AppendMenuW(opt, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(opt, MF_STRING | (g.set.includeCursor ? MF_CHECKED : 0), ID_OPT_CURSOR, L"마우스 커서 포함");
+    AppendMenuW(opt, MF_STRING | (g.set.hideWindow ? MF_CHECKED : 0), ID_OPT_HIDE, L"캡처 전에 BeetleView 숨기기");
+    AppendMenuW(opt, MF_STRING | (g.set.autoSave ? MF_CHECKED : 0), ID_OPT_AUTOSAVE, L"자동 저장");
+    AppendMenuW(opt, MF_STRING | (g.set.copyClipboard ? MF_CHECKED : 0), ID_OPT_CLIPBOARD, L"클립보드에 자동 복사");
+    AppendMenuW(opt, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(opt, MF_STRING, ID_OPEN_FOLDER, L"저장 폴더 열기");
+    AppendMenuW(opt, MF_STRING, ID_CHANGE_FOLDER, L"저장 폴더 변경...");
+
+    ComPtr<IWICBitmapSource> src;
+    UINT imageFlag = CurrentImageSource(src) ? 0 : MF_GRAYED;
+    AppendMenuW(menu, MF_STRING, ID_OPEN, L"열기...\tCtrl+O");
+    AppendMenuW(menu, MF_STRING | (g.kind == MediaKind::None ? MF_GRAYED : 0), ID_HOME, L"처음 화면\tCtrl+N");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(cap), L"화면 캡처");
+    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(opt), L"캡처 옵션");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING | imageFlag, ID_COPY, L"클립보드에 복사\tCtrl+C");
+    AppendMenuW(menu, MF_STRING | imageFlag, ID_SAVEAS, L"다른 이름으로 저장...\tCtrl+S");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING | (g.fullscreen ? MF_CHECKED : 0), ID_FULLSCREEN, L"전체 화면\tF");
+    AppendMenuW(menu, MF_STRING, ID_HELP, L"도움말\tF1");
+    AppendMenuW(menu, MF_STRING, ID_ABOUT, L"BeetleView 정보");
+
+    TrackPopupMenu(menu, TPM_RIGHTBUTTON, pt.x, pt.y, 0, g.hwnd, nullptr);
+    DestroyMenu(menu);  // also destroys the submenus
+}
+
+static void ToggleFullscreen();
+
+// Ctrl+N: close the current file and go back to the start screen.
+static void GoHome() {
+    CloseMedia();
+    g.files.clear();
+    g.fileIndex = -1;
+    g.showHelp = false;
+    UpdateTitle();
+    Invalidate();
+}
+
+static void ShowAbout() {
+    std::wstring text = L"BeetleView (비틀뷰)\n버전 " BEETLEVIEW_VERSION_WSTRING
+        L"\n\n이미지 · GIF · 동영상 뷰어 + 화면 캡처\nhttps://github.com/jileeun/beetleview";
+    MessageBoxW(g.hwnd, text.c_str(), L"BeetleView 정보", MB_OK | MB_ICONINFORMATION);
+}
+
+static void OnCommand(UINT id) {
+    if (id >= ID_DELAY_BASE && id < ID_DELAY_BASE + ARRAYSIZE(kDelays)) {
+        g.set.delaySec = kDelays[id - ID_DELAY_BASE];
+        SaveSettings();
+        return;
+    }
+    if (id >= ID_FIXED_BASE && id < ID_FIXED_BASE + ARRAYSIZE(kFixedSizes)) {
+        g.set.fixedW = kFixedSizes[id - ID_FIXED_BASE].cx;
+        g.set.fixedH = kFixedSizes[id - ID_FIXED_BASE].cy;
+        SaveSettings();
+        return;
+    }
+    switch (id) {
+    case ID_OPEN: ShowOpenDialog(); break;
+    case ID_CAP_FULL: DoCapture(capture::Mode::FullScreen, false); break;
+    case ID_CAP_ACTIVE: DoCapture(capture::Mode::ActiveWindow, false); break;
+    case ID_CAP_WINDOW: DoCapture(capture::Mode::WindowSelect, false); break;
+    case ID_CAP_REGION: DoCapture(capture::Mode::Region, false); break;
+    case ID_CAP_FIXED: DoCapture(capture::Mode::FixedRegion, false); break;
+    case ID_CAP_CONTROL: DoCapture(capture::Mode::Control, false); break;
+    case ID_CAP_FREEHAND: DoCapture(capture::Mode::Freehand, false); break;
+    case ID_CAP_REPEAT: DoCapture(g.lastCap.mode, true); break;
+    case ID_OPT_CURSOR: g.set.includeCursor = !g.set.includeCursor; SaveSettings(); break;
+    case ID_OPT_HIDE: g.set.hideWindow = !g.set.hideWindow; SaveSettings(); break;
+    case ID_OPT_AUTOSAVE: g.set.autoSave = !g.set.autoSave; SaveSettings(); break;
+    case ID_OPT_CLIPBOARD: g.set.copyClipboard = !g.set.copyClipboard; SaveSettings(); break;
+    case ID_OPEN_FOLDER:
+        SHCreateDirectoryExW(nullptr, g.set.saveFolder.c_str(), nullptr);
+        ShellExecuteW(g.hwnd, L"open", g.set.saveFolder.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        break;
+    case ID_CHANGE_FOLDER: ChangeSaveFolder(); break;
+    case ID_COPY: CopyCurrentImage(); break;
+    case ID_SAVEAS: SaveAsDialog(); break;
+    case ID_FULLSCREEN: ToggleFullscreen(); break;
+    case ID_HELP: g.showHelp = !g.showHelp; Invalidate(); break;
+    case ID_HOME: GoHome(); break;
+    case ID_ABOUT: ShowAbout(); break;
+    default: break;
+    }
 }
 
 static void OnPaint() {
@@ -932,6 +1514,7 @@ static void OnPaint() {
             DrawWelcome();
         }
         if (g.showHelp && g.kind != MediaKind::None) DrawHelpOverlay();
+        DrawToast();
 
         if (g.rt->EndDraw() == D2DERR_RECREATE_TARGET) DiscardDeviceResources();
     }
@@ -951,6 +1534,9 @@ static void OnKey(WPARAM vk) {
     RECT rc = ClientRect();
     switch (vk) {
     case 'O': if (ctrl) ShowOpenDialog(); break;
+    case 'C': if (ctrl) CopyCurrentImage(); break;
+    case 'S': if (ctrl) SaveAsDialog(); break;
+    case 'N': if (ctrl) GoHome(); break;
     case VK_LEFT: if (video) SeekBy(-5); else Navigate(-1); break;
     case VK_RIGHT: if (video) SeekBy(5); else Navigate(1); break;
     case VK_PRIOR: case VK_BACK: Navigate(-1); break;
@@ -1109,7 +1695,28 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             RECT rc = ClientRect();
             RECT bar{ 0, rc.bottom - static_cast<LONG>(BarHeight()), rc.right, rc.bottom };
             InvalidateRect(hwnd, &bar, FALSE);
+        } else if (wParam == TIMER_TOAST) {
+            KillTimer(hwnd, TIMER_TOAST);
+            g.toast.clear();
+            Invalidate();
         }
+        return 0;
+    case WM_HOTKEY:
+        for (const auto& h : kHotkeys)
+            if (h.id == static_cast<int>(wParam)) DoCapture(h.mode, false);
+        return 0;
+    case WM_CONTEXTMENU: {
+        POINT pt{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+        if (pt.x == -1 && pt.y == -1) {  // keyboard (Shift+F10 / menu key)
+            RECT rc = ClientRect();
+            pt = { rc.right / 2, rc.bottom / 2 };
+            ClientToScreen(hwnd, &pt);
+        }
+        ShowContextMenu(pt);
+        return 0;
+    }
+    case WM_COMMAND:
+        OnCommand(LOWORD(wParam));
         return 0;
     case WM_APP_MEDIA:
         if (lParam != g.engineGen || !g.engine) return 0;
@@ -1137,6 +1744,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         }
         return 0;
     case WM_DESTROY:
+        UnregisterCaptureHotkeys();
         CloseMedia();
         PostQuitMessage(0);
         return 0;
@@ -1190,12 +1798,16 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     if (!g.hwnd) return 1;
     g.dpi = GetDpiForWindow(g.hwnd) / 96.0f;
     CreateFonts();
+    LoadSettings();
+    BOOL noAnim = TRUE;  // hide/show instantly so captures never contain a fading viewer window
+    DwmSetWindowAttribute(g.hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &noAnim, sizeof(noAnim));
 
     g.videoWnd = CreateWindowExW(0, kVideoClass, nullptr, WS_CHILD | WS_CLIPSIBLINGS, 0, 0, 1, 1,
         g.hwnd, nullptr, hInst, nullptr);
 
     ShowWindow(g.hwnd, nShow);
     UpdateWindow(g.hwnd);
+    RegisterCaptureHotkeys();
 
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);

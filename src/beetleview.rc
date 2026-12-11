@@ -1,0 +1,29 @@
+#include <winver.h>
+#include "version.h"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION BEETLEVIEW_VERSION_MAJOR, BEETLEVIEW_VERSION_MINOR, BEETLEVIEW_VERSION_PATCH, 0
+ PRODUCTVERSION BEETLEVIEW_VERSION_MAJOR, BEETLEVIEW_VERSION_MINOR, BEETLEVIEW_VERSION_PATCH, 0
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+ FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "041204b0"
+        BEGIN
+            VALUE "FileDescription", "BeetleView - Image / GIF / Video viewer and screen capture"
+            VALUE "FileVersion", BEETLEVIEW_VERSION_STRING
+            VALUE "InternalName", "BeetleView"
+            VALUE "OriginalFilename", "BeetleView.exe"
+            VALUE "ProductName", "BeetleView"
+            VALUE "ProductVersion", BEETLEVIEW_VERSION_STRING
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x412, 1200
+    END
+END
