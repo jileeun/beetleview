@@ -188,6 +188,14 @@ struct App {
     std::vector<uint32_t> canvas, prevCanvas;
     int gifIndex = -1;
     bool gifPaused = false;
+    std::vector<UINT> gifStartMs;    // start time of each frame
+    UINT gifTotalMs = 0;             // length of one loop
+    ULONGLONG gifShownAt = 0;        // tick count when the current frame appeared
+    // Composited canvas snapshots taken every gifKeyStep frames, so seeking backwards does
+    // not have to recomposite from frame 0. Filled lazily as frames are first rendered.
+    struct GifKey { std::vector<uint32_t> canvas, prev; bool valid = false; };
+    std::vector<GifKey> gifKeys;
+    int gifKeyStep = 1;
     bool bitmapDirty = false;
 
     // Video
@@ -289,10 +297,21 @@ static std::wstring FormatTime(double sec) {
 
 static float BarHeight() { return 40.0f * g.dpi; }
 
+// Videos and animated GIFs get a control bar (play/pause, progress) at the bottom.
+static bool HasMediaBar() {
+    return (g.kind == MediaKind::Video || g.kind == MediaKind::Gif) && g.errorText.empty();
+}
+
 static RECT ClientRect() {
     RECT rc{};
     GetClientRect(g.hwnd, &rc);
     return rc;
+}
+
+// Vertical centre of the image area (above the media bar, if any).
+static float ViewCenterY() {
+    RECT rc = ClientRect();
+    return (rc.bottom - (HasMediaBar() ? BarHeight() : 0.0f)) / 2.0f;
 }
 
 static void Invalidate() { InvalidateRect(g.hwnd, nullptr, FALSE); }
@@ -330,7 +349,7 @@ static void UpdateTitle() {
 static void FitView() {
     if (!g.imgW || !g.imgH) return;
     RECT rc = ClientRect();
-    float vw = static_cast<float>(rc.right), vh = static_cast<float>(rc.bottom);
+    float vw = static_cast<float>(rc.right), vh = std::max(1.0f, rc.bottom - (HasMediaBar() ? BarHeight() : 0.0f));
     float s = std::min(vw / g.imgW, vh / g.imgH);
     if (s > 1.0f) s = 1.0f;  // don't upscale small images when fitting
     if (s <= 0) s = 1.0f;
@@ -344,7 +363,7 @@ static void ActualSize() {
     RECT rc = ClientRect();
     g.scale = 1.0f;
     g.offX = (rc.right - static_cast<float>(g.imgW)) / 2;
-    g.offY = (rc.bottom - static_cast<float>(g.imgH)) / 2;
+    g.offY = (rc.bottom - (HasMediaBar() ? BarHeight() : 0.0f) - static_cast<float>(g.imgH)) / 2;
     g.fit = false;
 }
 
@@ -482,6 +501,20 @@ static void GifGoto(int target) {
     if (n == 0) return;
     target = ((target % n) + n) % n;
     if (target == g.gifIndex) return;
+
+    // Start from the nearest snapshot at or before the target when that is closer than
+    // continuing from the current frame (always the case when going backwards).
+    const int step = std::max(1, g.gifKeyStep);
+    for (int k = std::min(target / step, static_cast<int>(g.gifKeys.size()) - 1); k >= 0; --k) {
+        const int keyFrame = k * step;
+        if (keyFrame <= g.gifIndex && g.gifIndex <= target) break;  // current frame is closer
+        const auto& key = g.gifKeys[k];
+        if (!key.valid) continue;
+        g.canvas = key.canvas;
+        g.prevCanvas = key.prev;
+        g.gifIndex = keyFrame;
+        break;
+    }
     if (target < g.gifIndex) {
         std::fill(g.canvas.begin(), g.canvas.end(), 0u);
         g.gifIndex = -1;
@@ -490,12 +523,36 @@ static void GifGoto(int target) {
         GifDisposeCurrent();
         ++g.gifIndex;
         GifRenderFrame(g.gifIndex);
+        if (g.gifIndex % step == 0) {
+            auto& key = g.gifKeys[g.gifIndex / step];
+            if (!key.valid) {
+                key.canvas = g.canvas;
+                if (g.gifFrames[g.gifIndex].disposal == 3) key.prev = g.prevCanvas;
+                key.valid = true;
+            }
+        }
     }
     g.bitmapDirty = true;
+    g.gifShownAt = GetTickCount64();
+}
+
+// Playback position within the loop, interpolated inside the current frame while playing.
+static double GifPositionMs() {
+    if (g.gifIndex < 0 || g.gifIndex >= static_cast<int>(g.gifStartMs.size())) return 0;
+    double pos = g.gifStartMs[g.gifIndex];
+    if (!g.gifPaused && !g.seeking)
+        pos += std::min<double>(static_cast<double>(GetTickCount64() - g.gifShownAt), g.gifFrames[g.gifIndex].delayMs);
+    return pos;
+}
+
+// Frame showing at `ms` from the start of the loop.
+static int GifFrameAt(double ms) {
+    auto it = std::upper_bound(g.gifStartMs.begin(), g.gifStartMs.end(), static_cast<UINT>(std::max(0.0, ms)));
+    return std::max(0, static_cast<int>(it - g.gifStartMs.begin()) - 1);
 }
 
 static void GifScheduleNext() {
-    if (g.kind != MediaKind::Gif || g.gifPaused || g.gifIndex < 0) return;
+    if (g.kind != MediaKind::Gif || g.gifPaused || g.seeking || g.gifIndex < 0) return;
     SetTimer(g.hwnd, TIMER_GIF, g.gifFrames[g.gifIndex].delayMs, nullptr);
 }
 
@@ -534,13 +591,29 @@ static HRESULT LoadGif(const std::wstring& path) {
     }
     if (!W || !H) return E_FAIL;
 
+    g.gifStartMs.clear();
+    g.gifTotalMs = 0;
+    for (const auto& f : g.gifFrames) {
+        g.gifStartMs.push_back(g.gifTotalMs);
+        g.gifTotalMs += f.delayMs;
+    }
+
     g.imgW = W;
     g.imgH = H;
     g.canvas.assign(static_cast<size_t>(W) * H, 0u);
+    {
+        // Keep snapshots within ~128 MB, and at least 8 frames apart.
+        const unsigned long long frameBytes = 4ull * W * H, budget = 128ull << 20;
+        const unsigned long long need = (static_cast<unsigned long long>(n) * frameBytes + budget - 1) / budget;
+        g.gifKeyStep = static_cast<int>(std::min<unsigned long long>(std::max<unsigned long long>(8, need), n));
+        g.gifKeys.clear();
+        g.gifKeys.resize((n + g.gifKeyStep - 1) / g.gifKeyStep);
+    }
     g.gifIndex = -1;
     g.gifPaused = false;
     GifGoto(0);
     GifScheduleNext();
+    SetTimer(g.hwnd, TIMER_VIDEO_UI, 100, nullptr);  // progress bar refresh
     return S_OK;
 }
 
@@ -601,8 +674,12 @@ static HRESULT LoadVideo(const std::wstring& path) {
 static void TogglePlay() {
     if (g.kind == MediaKind::Gif) {
         g.gifPaused = !g.gifPaused;
-        if (g.gifPaused) KillTimer(g.hwnd, TIMER_GIF);
-        else GifScheduleNext();
+        if (g.gifPaused) {
+            KillTimer(g.hwnd, TIMER_GIF);
+        } else {
+            g.gifShownAt = GetTickCount64();  // resume from the start of the shown frame
+            GifScheduleNext();
+        }
         UpdateTitle();
         Invalidate();
     } else if (g.kind == MediaKind::Video && g.engine) {
@@ -635,6 +712,18 @@ static void TrackRange(float& x0, float& x1) {
 }
 
 static void SeekToX(int x) {
+    if (g.kind == MediaKind::Gif) {
+        if (g.gifTotalMs == 0) return;
+        float x0, x1;
+        TrackRange(x0, x1);
+        double r = std::clamp((x - x0) / (x1 - x0), 0.0f, 1.0f);
+        int target = std::min(GifFrameAt(r * g.gifTotalMs), static_cast<int>(g.gifFrames.size()) - 1);
+        if (target == g.gifIndex) return;  // still on the same frame: nothing to redraw
+        GifGoto(target);
+        UpdateTitle();
+        Invalidate();
+        return;
+    }
     if (!g.engine) return;
     double dur = g.engine->GetDuration();
     if (!std::isfinite(dur) || dur <= 0) return;
@@ -669,6 +758,10 @@ static void CloseMedia() {
     g.canvas.clear();
     g.prevCanvas.clear();
     g.gifIndex = -1;
+    g.gifStartMs.clear();
+    g.gifTotalMs = 0;
+    g.gifKeys.clear();
+    g.gifKeyStep = 1;
     g.imgW = g.imgH = 0;
     g.dragging = false;
     g.kind = MediaKind::None;
@@ -885,7 +978,7 @@ static const wchar_t* kHelpText =
     L"확대 / 축소  마우스 휠  ·  + / -\n"
     L"창에 맞춤  0   ·   원본 크기  1   ·   이동  드래그\n"
     L"재생 / 일시정지  Space  (GIF · 동영상)\n"
-    L"GIF 프레임 이동  ,  /  .\n"
+    L"GIF 프레임 이동  ,  /  .   ·   위치 이동  아래 진행 바 클릭 · 드래그\n"
     L"동영상 탐색  ← / → (5초)  ·  볼륨  ↑ / ↓ · 휠  ·  음소거  M\n"
     L"전체 화면  F · 더블클릭  ·  나가기  Esc\n"
     L"화면 캡처  PrtSc 전체 · Alt+PrtSc 활성 창 · Shift+PrtSc 영역\n"
@@ -914,17 +1007,20 @@ static void DrawImage() {
     }
 }
 
-static void DrawVideoBar() {
+static void DrawMediaBar() {
     RECT rc = ClientRect();
     float H = BarHeight();
     float top = rc.bottom - H;
     FillBox(D2D1::RectF(0, top, static_cast<float>(rc.right), static_cast<float>(rc.bottom)), D2D1::ColorF(0x202020));
-    if (!g.engine) return;
+    const bool gif = g.kind == MediaKind::Gif;
+    if (!gif && !g.engine) return;
+    if (gif && g.gifFrames.empty()) return;
 
     // Play / pause glyph
     float cx = H / 2, cy = top + H / 2, s = H * 0.25f;
     g.brush->SetColor(D2D1::ColorF(0xEEEEEE));
-    if (g.engine->IsPaused() || g.engine->IsEnded()) {
+    const bool stopped = gif ? g.gifPaused : (g.engine->IsPaused() || g.engine->IsEnded());
+    if (stopped) {
         ComPtr<ID2D1PathGeometry> geo;
         ComPtr<ID2D1GeometrySink> sink;
         if (SUCCEEDED(g.d2d->CreatePathGeometry(&geo)) && SUCCEEDED(geo->Open(&sink))) {
@@ -941,8 +1037,8 @@ static void DrawVideoBar() {
     }
 
     // Progress track
-    double cur = g.engine->GetCurrentTime();
-    double dur = g.engine->GetDuration();
+    double cur = gif ? GifPositionMs() / 1000.0 : g.engine->GetCurrentTime();
+    double dur = gif ? g.gifTotalMs / 1000.0 : g.engine->GetDuration();
     float x0, x1;
     TrackRange(x0, x1);
     float th = 4 * g.dpi;
@@ -955,9 +1051,17 @@ static void DrawVideoBar() {
         g.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(xp, cy), 6 * g.dpi, 6 * g.dpi), g.brush.Get());
     }
 
-    // Time + volume
+    // Time + volume (video) or frame number (GIF)
     std::wstring t = FormatTime(cur) + L" / " + FormatTime(dur) + L"    ";
-    t += g.muted ? L"음소거" : (L"볼륨 " + std::to_wstring(static_cast<int>(std::lround(g.volume * 100))) + L"%");
+    if (gif && dur < 60) {  // short animations: whole seconds would always read 00:00
+        wchar_t buf[48];
+        swprintf_s(buf, L"%.1f / %.1f초    ", cur, dur);
+        t = buf;
+    }
+    if (gif)
+        t += L"프레임 " + std::to_wstring(g.gifIndex + 1) + L" / " + std::to_wstring(g.gifFrames.size());
+    else
+        t += g.muted ? L"음소거" : (L"볼륨 " + std::to_wstring(static_cast<int>(std::lround(g.volume * 100))) + L"%");
     DrawLabel(t, g.fontBar.Get(), D2D1::RectF(x1 + 10 * g.dpi, top, rc.right - 12 * g.dpi, static_cast<float>(rc.bottom)),
         D2D1::ColorF(0xDDDDDD));
 }
@@ -1097,7 +1201,7 @@ static void DrawToast() {
     layout->GetMetrics(&m);
     float pad = 10 * g.dpi;
     float w = m.width + pad * 2, h = m.height + pad * 2;
-    float bottom = rc.bottom - 20 * g.dpi - (g.kind == MediaKind::Video ? BarHeight() : 0);
+    float bottom = rc.bottom - 20 * g.dpi - (HasMediaBar() ? BarHeight() : 0);
     D2D1_RECT_F r = D2D1::RectF((rc.right - w) / 2, bottom - h, (rc.right + w) / 2, bottom);
     g.brush->SetColor(D2D1::ColorF(0, 0, 0, 0.8f));
     g.rt->FillRoundedRectangle(D2D1::RoundedRect(r, 8 * g.dpi, 8 * g.dpi), g.brush.Get());
@@ -1840,6 +1944,7 @@ static void OnPaint() {
         } else if (g.kind == MediaKind::Image || g.kind == MediaKind::Gif) {
             EnsureBitmap();
             DrawImage();
+            if (g.kind == MediaKind::Gif) DrawMediaBar();
         } else if (g.kind == MediaKind::Video) {
             if (g.videoReady && g.engine && !g.engine->HasVideo()) {
                 D2D1_RECT_F area = full;
@@ -1850,7 +1955,7 @@ static void OnPaint() {
                 area.bottom -= BarHeight();
                 DrawLabel(L"불러오는 중...", g.fontCenter.Get(), area, D2D1::ColorF(0x888888));
             }
-            DrawVideoBar();
+            DrawMediaBar();
         } else {
             DrawWelcome();
         }
@@ -1865,8 +1970,8 @@ static void OnPaint() {
 // ---------------------------------------------------------------------------
 // Window procedures
 // ---------------------------------------------------------------------------
-static bool InVideoBar(int y) {
-    return g.kind == MediaKind::Video && y >= ClientRect().bottom - BarHeight();
+static bool InMediaBar(int y) {
+    return HasMediaBar() && g.errorText.empty() && y >= ClientRect().bottom - BarHeight();
 }
 
 static void OnKey(WPARAM vk) {
@@ -1897,8 +2002,8 @@ static void OnKey(WPARAM vk) {
     case VK_F1: case 'H': g.showHelp = !g.showHelp; Invalidate(); break;
     case '0': case VK_NUMPAD0: FitView(); UpdateTitle(); Invalidate(); break;
     case '1': case VK_NUMPAD1: if (g.imgW) { ActualSize(); UpdateTitle(); Invalidate(); } break;
-    case VK_OEM_PLUS: case VK_ADD: ZoomAt(1.25f, rc.right / 2.0f, rc.bottom / 2.0f); break;
-    case VK_OEM_MINUS: case VK_SUBTRACT: ZoomAt(0.8f, rc.right / 2.0f, rc.bottom / 2.0f); break;
+    case VK_OEM_PLUS: case VK_ADD: ZoomAt(1.25f, rc.right / 2.0f, ViewCenterY()); break;
+    case VK_OEM_MINUS: case VK_SUBTRACT: ZoomAt(0.8f, rc.right / 2.0f, ViewCenterY()); break;
     case VK_OEM_COMMA: case VK_OEM_PERIOD:
         if (g.kind == MediaKind::Gif) {
             g.gifPaused = true;
@@ -1969,11 +2074,12 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
     case WM_LBUTTONDOWN: {
         int x = GET_X_LPARAM(lParam), y = GET_Y_LPARAM(lParam);
         SetFocus(hwnd);
-        if (InVideoBar(y)) {
+        if (InMediaBar(y)) {
             if (x < BarHeight()) {
                 TogglePlay();
             } else {
                 g.seeking = true;
+                if (g.kind == MediaKind::Gif) KillTimer(hwnd, TIMER_GIF);  // hold the frame while dragging
                 SetCapture(hwnd);
                 SeekToX(x);
             }
@@ -1999,12 +2105,17 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
     case WM_LBUTTONUP:
     case WM_CAPTURECHANGED:
         if (g.seeking || g.dragging) {
+            const bool wasSeeking = g.seeking;
             g.seeking = g.dragging = false;
             if (msg == WM_LBUTTONUP) ReleaseCapture();
+            if (wasSeeking && g.kind == MediaKind::Gif && !g.gifPaused) {
+                g.gifShownAt = GetTickCount64();
+                GifScheduleNext();  // continue playing from the chosen frame
+            }
         }
         return 0;
     case WM_LBUTTONDBLCLK:
-        if (!InVideoBar(GET_Y_LPARAM(lParam))) ToggleFullscreen();
+        if (!InMediaBar(GET_Y_LPARAM(lParam))) ToggleFullscreen();
         return 0;
     case WM_APP_VIDEO_CLICK:
         TogglePlay();
@@ -2034,6 +2145,8 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 Invalidate();
             }
         } else if (wParam == TIMER_VIDEO_UI) {
+            // A paused GIF's bar only changes when seeking, which repaints by itself.
+            if (g.kind == MediaKind::Gif && g.gifPaused) return 0;
             RECT rc = ClientRect();
             RECT bar{ 0, rc.bottom - static_cast<LONG>(BarHeight()), rc.right, rc.bottom };
             InvalidateRect(hwnd, &bar, FALSE);
