@@ -1,6 +1,8 @@
 # BeetleView (비틀뷰)
 
-**현재 버전: 0.4.0** · 변경 내역은 [CHANGELOG.md](CHANGELOG.md)
+<img src="assets/beetleview.png" width="96" alt="BeetleView 아이콘">
+
+**현재 버전: 0.4.1** · 변경 내역은 [CHANGELOG.md](CHANGELOG.md)
 
 Windows용 가벼운 미디어 뷰어 + 화면 캡처 도구입니다. C++로 작성했고, 외부 라이브러리 없이 Windows 기본 API(Win32, Direct2D, WIC, Media Foundation)만 사용합니다.
 
@@ -99,7 +101,8 @@ cmake --build out --config Release
 - [ ] 트레이 아이콘 상주
 - [ ] 이미지 회전
 - [ ] 썸네일 목록
-- [ ] 앱 아이콘 및 파일 연결
+- [x] 앱 아이콘 — 0.4.1
+- [ ] 파일 연결
 
 ## 구조
 
@@ -109,6 +112,7 @@ src/capture.*     화면 캡처 (화면 grab, 선택 오버레이, 돋보기)
 src/recorder.*    화면 녹화 (MP4/GIF 인코딩 스레드, 카운트다운, 테두리, 컨트롤 바)
 src/version.h     버전 번호 (기능/변경마다 올림)
 src/beetleview.rc exe 버전 정보 리소스
+assets/           앱 아이콘 (make_icon.py로 생성 → beetleview.ico, beetleview.png)
 build.bat         MSVC 빌드 스크립트
 CMakeLists.txt    CMake 빌드 설정
 ```
