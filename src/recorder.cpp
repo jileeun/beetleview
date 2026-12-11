@@ -204,6 +204,15 @@ struct Mp4Writer {
     }
 
     HRESULT Close() { return w ? w->Finalize() : S_OK; }
+
+    // Drops an unfinished file: shut the media sink down first so it releases the file handle
+    // (it may still hold it through queued work), then the file can be deleted or reopened.
+    void Abandon() {
+        if (!w) return;
+        ComPtr<IMFMediaSink> sink;
+        if (SUCCEEDED(w->GetServiceForStream(static_cast<DWORD>(MF_SINK_WRITER_MEDIASINK), GUID_NULL, IID_PPV_ARGS(&sink)))) sink->Shutdown();
+        w.Reset();
+    }
 };
 
 // ---------------------------------------------------------------------------
@@ -358,7 +367,8 @@ void Worker(Session* ss) {
             const UINT w = static_cast<UINT>(Width(area)) & ~1u, h = static_cast<UINT>(Height(area)) & ~1u;
             hr = mw.Open(ss->path, w, h, fps, true);
             if (FAILED(hr)) {  // some hardware encoders reject the size: retry with the software encoder
-                mw.w.Reset();
+                mw.Abandon();
+                DeleteFileW(ss->path.c_str());
                 hr = mw.Open(ss->path, w, h, fps, false);
             } else {
                 usedHardware = true;
@@ -402,6 +412,7 @@ void Worker(Session* ss) {
                 // A hardware encoder may accept the media type but fail on the first frame:
                 // start over with the software encoder.
                 usedHardware = false;
+                mw.Abandon();
                 mw = Mp4Writer{};
                 DeleteFileW(ss->path.c_str());
                 hr = mw.Open(ss->path, static_cast<UINT>(Width(area)) & ~1u, static_cast<UINT>(Height(area)) & ~1u, fps, false);
@@ -423,7 +434,9 @@ void Worker(Session* ss) {
         }
         endT = std::max<LONGLONG>(lastT, 0) + 10000000LL / fps;
         if (lastT < 0) {
-            hr = E_ABORT;  // stopped before the first frame (e.g. paused while the encoder started): nothing to keep
+            // Stopped before the first frame (e.g. paused while the encoder started): nothing to keep.
+            // A real failure (first write / encoder fallback) keeps its error code.
+            if (SUCCEEDED(hr)) hr = E_ABORT;
         } else if (SUCCEEDED(hr)) {
             hr = mp4 ? mw.Close() : gw.Close(endT);
         } else {
@@ -434,12 +447,14 @@ void Worker(Session* ss) {
     }
 
     if (FAILED(hr)) {  // cancelled or failed: don't leave a broken file behind
-        mw.w.Reset();
+        mw.Abandon();
         gw.Abandon();
         DeleteFileW(ss->path.c_str());
     }
     ss->seconds = endT / 1e7;
     ss->hr = hr;
+    mw = Mp4Writer{};  // release COM objects before CoUninitialize
+    gw = GifWriter{};
     timeEndPeriod(1);
     if (comOk) CoUninitialize();
     PostMessageW(ss->notify, ss->doneMsg, 0, 0);
@@ -692,7 +707,8 @@ POINT BarPosition(int w, int h) {
     GetMonitorInfoW(MonitorFromRect(&s->area, MONITOR_DEFAULTTONEAREST), &mi);
     const RECT& work = mi.rcWork;
     const int gap = Px(8);
-    int x = std::clamp(static_cast<int>(s->area.right) - w, static_cast<int>(work.left), static_cast<int>(work.right) - w);
+    const int lo = static_cast<int>(work.left), hi = std::max(lo, static_cast<int>(work.right) - w);  // bar may be wider than the screen
+    int x = std::clamp(static_cast<int>(s->area.right) - w, lo, hi);
     int y = s->area.bottom + gap;
     if (y + h > work.bottom) y = s->area.top - gap - h;
     if (y < work.top) {

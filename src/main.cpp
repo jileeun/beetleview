@@ -68,6 +68,7 @@ constexpr UINT WM_APP_REC_DONE = WM_APP + 5;      // the screen recorder finishe
 constexpr UINT_PTR TIMER_GIF = 1;
 constexpr UINT_PTR TIMER_VIDEO_UI = 2;
 constexpr UINT_PTR TIMER_TOAST = 3;
+constexpr UINT_PTR TIMER_REC_DONE = 4;  // retry WM_APP_REC_DONE once a menu / dialog / capture has closed
 
 // Context menu commands
 enum : UINT {
@@ -1566,8 +1567,9 @@ static void DoCapture(capture::Mode mode, bool repeat) {
     bool ok = repeat ? capture::Repeat(g.lastCap, opt, img) : capture::Run(mode, opt, img, g.lastCap);
 
     const bool recording = recorder::Active();  // keep the window out of an ongoing recording
-    if (!recording && (hide || (ok && !wasShown))) ShowWindow(g.hwnd, IsIconic(g.hwnd) ? SW_RESTORE : SW_SHOW);
-    if (!recording && (hide || ok)) SetForegroundWindow(g.hwnd);
+    // While recording, only undo our own hiding; don't pop a hidden window into the recording.
+    if (hide || (!recording && ok && !wasShown)) ShowWindow(g.hwnd, IsIconic(g.hwnd) ? SW_RESTORE : SW_SHOW);
+    if (hide || (!recording && ok)) SetForegroundWindow(g.hwnd);
     if (ok) HandleCaptureResult(img);
     g.capturing = false;
 }
@@ -1636,7 +1638,10 @@ static void OnRecordingDone() {
         g.recNotes.clear();
         return;
     }
-    OpenPath(r.path);
+    OpenPath(r.path);  // may be declined (unsaved-capture prompt cancelled)
+    const bool shown = g.fileIndex >= 0 && g.fileIndex < static_cast<int>(g.files.size()) &&
+                       _wcsicmp(fs::path(g.files[g.fileIndex]).filename().c_str(), fs::path(r.path).filename().c_str()) == 0;
+    if (!shown) g.recNotes += L"\n(녹화 파일은 열지 않았습니다. 녹화 폴더에서 열 수 있습니다)";
     std::wstring msg = r.hr == S_FALSE ? L"녹화 중 오류로 멈췄지만, 그때까지 녹화한 부분은 저장했습니다 ("
                                        : L"녹화를 저장했습니다 (";
     ShowToast(msg + FormatTime(r.seconds) + L"): " + r.path + g.recNotes);
@@ -2032,6 +2037,9 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             RECT rc = ClientRect();
             RECT bar{ 0, rc.bottom - static_cast<LONG>(BarHeight()), rc.right, rc.bottom };
             InvalidateRect(hwnd, &bar, FALSE);
+        } else if (wParam == TIMER_REC_DONE) {
+            KillTimer(hwnd, TIMER_REC_DONE);
+            PostMessageW(hwnd, WM_APP_REC_DONE, 0, 0);
         } else if (wParam == TIMER_TOAST) {
             KillTimer(hwnd, TIMER_TOAST);
             g.toast.clear();
@@ -2093,6 +2101,10 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         }
         return 0;
     case WM_APP_REC_DONE:
+        if (g.modal > 0 || g.capturing) {  // a menu / dialog / capture overlay is open: handle it afterwards
+            SetTimer(hwnd, TIMER_REC_DONE, 200, nullptr);
+            return 0;
+        }
         OnRecordingDone();
         return 0;
     case WM_APP_OPEN_PENDING:
