@@ -65,6 +65,10 @@ constexpr UINT WM_APP_VIDEO_CLICK = WM_APP + 2;
 constexpr UINT WM_APP_VIDEO_DBLCLK = WM_APP + 3;
 constexpr UINT WM_APP_OPEN_PENDING = WM_APP + 4;  // open g.pendingOpen (forwarded by another instance)
 constexpr UINT WM_APP_REC_DONE = WM_APP + 5;      // the screen recorder finished (call recorder::Finish)
+constexpr UINT WM_APP_TRAY = WM_APP + 6;          // notification-area icon events
+constexpr UINT kTrayId = 1;
+static const wchar_t* kRunKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+static const wchar_t* kTrayArg = L"--tray";       // start hidden in the tray (used by "start with Windows")
 constexpr UINT_PTR TIMER_GIF = 1;
 constexpr UINT_PTR TIMER_VIDEO_UI = 2;
 constexpr UINT_PTR TIMER_TOAST = 3;
@@ -79,6 +83,7 @@ enum : UINT {
     ID_COPY, ID_SAVEAS, ID_FULLSCREEN, ID_HELP, ID_HOME, ID_ABOUT,
     ID_REC_FULL, ID_REC_REGION, ID_REC_WINDOW, ID_REC_FIXED, ID_REC_STOP, ID_REC_PAUSE,
     ID_REC_MP4, ID_REC_GIF, ID_REC_CURSOR, ID_REC_CLICKS, ID_REC_COUNTDOWN, ID_REC_OPEN_FOLDER, ID_REC_CHANGE_FOLDER,
+    ID_TRAY_SHOW, ID_EXIT, ID_OPT_TRAY_CLOSE, ID_OPT_AUTOSTART,
     ID_DELAY_BASE = 200,   // + index into kDelays
     ID_FIXED_BASE = 220,   // + index into kFixedSizes
     ID_FPS_BASE = 240,     // + index into kFps
@@ -105,6 +110,9 @@ struct Settings {
     bool recClicks = true;
     bool recCountdown = true;
     std::wstring recordFolder;
+    // Tray
+    bool trayOnClose = true;         // the close button hides to the tray instead of quitting
+    bool trayHintShown = false;      // "still running in the tray" balloon was shown once
 };
 
 struct GifFrameInfo {
@@ -219,6 +227,8 @@ struct App {
     std::wstring pendingOpen;        // file forwarded by a second instance
     std::wstring recNotes;           // captures taken during a recording, reported when it ends
     capture::LastCapture lastCap;
+    bool trayAdded = false;
+    bool quitting = false;           // "exit" chosen: WM_CLOSE really closes
     std::wstring toast;
 };
 
@@ -983,6 +993,7 @@ static const wchar_t* kHelpText =
     L"전체 화면  F · 더블클릭  ·  나가기  Esc\n"
     L"화면 캡처  PrtSc 전체 · Alt+PrtSc 활성 창 · Shift+PrtSc 영역\n"
     L"화면 녹화  Ctrl+R 영역 녹화  ·  녹화 중: F9 중지 · Shift+F9 일시정지\n"
+    L"창을 닫아도 트레이에 남아 캡처 단축키 동작  ·  종료  트레이 아이콘 우클릭 → 종료\n"
     L"클립보드 복사  Ctrl+C  ·  저장  Ctrl+S  ·  처음 화면  Ctrl+N  ·  메뉴  우클릭\n"
     L"도움말  F1";
 
@@ -1157,6 +1168,8 @@ static void LoadSettings() {
     s.recCursor = RegReadDword(L"RecordCursor", 1) != 0;
     s.recClicks = RegReadDword(L"RecordClicks", 1) != 0;
     s.recCountdown = RegReadDword(L"RecordCountdown", 1) != 0;
+    s.trayOnClose = RegReadDword(L"TrayOnClose", 1) != 0;
+    s.trayHintShown = RegReadDword(L"TrayHintShown", 0) != 0;
     s.recordFolder = RegReadString(L"RecordFolder");
     if (s.recordFolder.empty()) s.recordFolder = DefaultRecordFolder();
 }
@@ -1178,6 +1191,72 @@ static void SaveSettings() {
     RegWriteDword(L"RecordClicks", s.recClicks);
     RegWriteDword(L"RecordCountdown", s.recCountdown);
     RegWriteString(L"RecordFolder", s.recordFolder);
+    RegWriteDword(L"TrayOnClose", s.trayOnClose);
+    RegWriteDword(L"TrayHintShown", s.trayHintShown);
+}
+
+// ---------------------------------------------------------------------------
+// Notification-area (tray) icon and "start with Windows"
+// ---------------------------------------------------------------------------
+static void TrayAdd() {
+    NOTIFYICONDATAW nid{ sizeof(nid) };
+    nid.hWnd = g.hwnd;
+    nid.uID = kTrayId;
+    nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;
+    nid.uCallbackMessage = WM_APP_TRAY;
+    nid.hIcon = static_cast<HICON>(LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1), IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR));
+    wcscpy_s(nid.szTip, L"BeetleView - 캡처 단축키 대기 중");
+    g.trayAdded = Shell_NotifyIconW(NIM_ADD, &nid) != FALSE;
+    if (g.trayAdded) {
+        nid.uVersion = NOTIFYICON_VERSION_4;
+        Shell_NotifyIconW(NIM_SETVERSION, &nid);
+    }
+    if (nid.hIcon) DestroyIcon(nid.hIcon);
+}
+
+static void TrayRemove() {
+    if (!g.trayAdded) return;
+    NOTIFYICONDATAW nid{ sizeof(nid) };
+    nid.hWnd = g.hwnd;
+    nid.uID = kTrayId;
+    Shell_NotifyIconW(NIM_DELETE, &nid);
+    g.trayAdded = false;
+}
+
+static void TrayBalloon(const std::wstring& text) {
+    if (!g.trayAdded) return;
+    NOTIFYICONDATAW nid{ sizeof(nid) };
+    nid.hWnd = g.hwnd;
+    nid.uID = kTrayId;
+    nid.uFlags = NIF_INFO;
+    nid.dwInfoFlags = NIIF_INFO | NIIF_RESPECT_QUIET_TIME;
+    wcscpy_s(nid.szInfoTitle, kAppName);
+    wcsncpy_s(nid.szInfo, text.c_str(), _TRUNCATE);
+    Shell_NotifyIconW(NIM_MODIFY, &nid);
+}
+
+static std::wstring ExePath() {
+    std::wstring p(MAX_PATH, L'\0');
+    for (;;) {
+        DWORD n = GetModuleFileNameW(nullptr, p.data(), static_cast<DWORD>(p.size()));
+        if (n < p.size()) { p.resize(n); return p; }
+        p.resize(p.size() * 2);
+    }
+}
+
+static bool AutostartEnabled() {
+    return RegGetValueW(HKEY_CURRENT_USER, kRunKey, kAppName, RRF_RT_REG_SZ, nullptr, nullptr, nullptr) == ERROR_SUCCESS;
+}
+
+static void SetAutostart(bool on) {
+    if (on) {
+        std::wstring cmd = L"\"" + ExePath() + L"\" " + kTrayArg;
+        RegSetKeyValueW(HKEY_CURRENT_USER, kRunKey, kAppName, REG_SZ, cmd.c_str(),
+            static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t)));
+    } else {
+        RegDeleteKeyValueW(HKEY_CURRENT_USER, kRunKey, kAppName);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1187,6 +1266,12 @@ static void ShowToast(const std::wstring& text) {
     g.toast = text;
     SetTimer(g.hwnd, TIMER_TOAST, 4000, nullptr);
     Invalidate();
+}
+
+// Message for the user: a toast in the window, or a tray balloon while the window is hidden.
+static void Notify(const std::wstring& text) {
+    if (IsWindowVisible(g.hwnd) && !IsIconic(g.hwnd)) ShowToast(text);
+    else TrayBalloon(text);
 }
 
 static void DrawToast() {
@@ -1507,7 +1592,7 @@ static void RegisterCaptureHotkeys() {
         }
     }
     if (!failed.empty())
-        ShowToast(L"다른 프로그램이 사용 중이라 캡처 단축키를 등록하지 못했습니다: " + failed + L"\n(우클릭 메뉴의 '화면 캡처'는 사용할 수 있습니다)");
+        Notify(L"다른 프로그램이 사용 중이라 캡처 단축키를 등록하지 못했습니다: " + failed + L"\n(우클릭 메뉴의 '화면 캡처'는 사용할 수 있습니다)");
 }
 
 static void UnregisterCaptureHotkeys() {
@@ -1760,7 +1845,8 @@ static void ToggleRecording() {
 // ---------------------------------------------------------------------------
 // Context menu
 // ---------------------------------------------------------------------------
-static void ShowContextMenu(POINT pt) {
+// Window context menu, or the tray icon menu (tray = true).
+static void ShowContextMenu(POINT pt, bool tray = false) {
     HMENU menu = CreatePopupMenu(), cap = CreatePopupMenu(), opt = CreatePopupMenu();
     HMENU delay = CreatePopupMenu(), fixed = CreatePopupMenu();
     HMENU rec = CreatePopupMenu(), recOpt = CreatePopupMenu(), fps = CreatePopupMenu();
@@ -1823,6 +1909,32 @@ static void ShowContextMenu(POINT pt) {
     AppendMenuW(opt, MF_STRING, ID_OPEN_FOLDER, L"저장 폴더 열기");
     AppendMenuW(opt, MF_STRING, ID_CHANGE_FOLDER, L"저장 폴더 변경...");
 
+    HMENU prog = CreatePopupMenu();
+    AppendMenuW(prog, MF_STRING | (g.set.trayOnClose ? MF_CHECKED : 0), ID_OPT_TRAY_CLOSE, L"창을 닫으면 트레이에 남기기");
+    AppendMenuW(prog, MF_STRING | (AutostartEnabled() ? MF_CHECKED : 0), ID_OPT_AUTOSTART, L"Windows 시작 시 자동 실행");
+
+    if (tray) {
+        AppendMenuW(menu, MF_STRING | MF_DEFAULT, ID_TRAY_SHOW, L"BeetleView 열기");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(cap), L"화면 캡처");
+        AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(rec), recActive ? L"화면 녹화 (녹화 중)" : L"화면 녹화");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(opt), L"캡처 옵션");
+        AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(recOpt), L"녹화 옵션");
+        AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(prog), L"프로그램 설정");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, ID_EXIT, L"종료");
+        // Required so the menu closes when the user clicks elsewhere (see TrackPopupMenu docs).
+        SetForegroundWindow(g.hwnd);
+        {
+            ModalScope modal;
+            TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, 0, g.hwnd, nullptr);
+        }
+        PostMessageW(g.hwnd, WM_NULL, 0, 0);
+        DestroyMenu(menu);
+        return;
+    }
+
     ComPtr<IWICBitmapSource> src;
     UINT imageFlag = CurrentImageSource(src) ? 0 : MF_GRAYED;
     AppendMenuW(menu, MF_STRING, ID_OPEN, L"열기...\tCtrl+O");
@@ -1838,7 +1950,10 @@ static void ShowContextMenu(POINT pt) {
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING | (g.fullscreen ? MF_CHECKED : 0), ID_FULLSCREEN, L"전체 화면\tF");
     AppendMenuW(menu, MF_STRING, ID_HELP, L"도움말\tF1");
+    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(prog), L"프로그램 설정");
     AppendMenuW(menu, MF_STRING, ID_ABOUT, L"BeetleView 정보");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, ID_EXIT, L"종료");
 
     {
         ModalScope modal;
@@ -1848,6 +1963,25 @@ static void ShowContextMenu(POINT pt) {
 }
 
 static void ToggleFullscreen();
+
+// Brings the window back from the tray / minimised state.
+static void ShowMainWindow() {
+    ShowWindow(g.hwnd, IsIconic(g.hwnd) ? SW_RESTORE : SW_SHOW);
+    SetForegroundWindow(g.hwnd);
+}
+
+// Hides the window to the tray (close button). Playback stops so nothing keeps making sound.
+static void HideToTray() {
+    if (g.kind == MediaKind::Video && g.engine && !g.engine->IsPaused()) g.engine->Pause();
+    if (g.kind == MediaKind::Gif && !g.gifPaused) TogglePlay();
+    if (g.fullscreen) ToggleFullscreen();
+    ShowWindow(g.hwnd, SW_HIDE);
+    if (!g.set.trayHintShown) {
+        g.set.trayHintShown = true;
+        SaveSettings();
+        TrayBalloon(L"BeetleView는 트레이에서 계속 실행됩니다. 캡처 단축키(PrtSc 등)를 그대로 쓸 수 있고, 종료는 트레이 아이콘 우클릭 → 종료입니다.");
+    }
+}
 
 // Ctrl+N: close the current file and go back to the start screen.
 static void GoHome() {
@@ -1925,6 +2059,18 @@ static void OnCommand(UINT id) {
     case ID_HELP: g.showHelp = !g.showHelp; Invalidate(); break;
     case ID_HOME: GoHome(); break;
     case ID_ABOUT: ShowAbout(); break;
+    case ID_TRAY_SHOW: ShowMainWindow(); break;
+    case ID_EXIT:
+        g.quitting = true;
+        PostMessageW(g.hwnd, WM_CLOSE, 0, 0);
+        break;
+    case ID_OPT_TRAY_CLOSE: g.set.trayOnClose = !g.set.trayOnClose; SaveSettings(); break;
+    case ID_OPT_AUTOSTART: {
+        bool on = !AutostartEnabled();
+        SetAutostart(on);
+        Notify(on ? L"Windows에 로그인하면 BeetleView가 트레이에서 시작됩니다." : L"자동 실행을 껐습니다.");
+        break;
+    }
     default: break;
     }
 }
@@ -2026,6 +2172,12 @@ static LRESULT CALLBACK VideoWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 }
 
 static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    static const UINT taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+    if (msg == taskbarCreated && taskbarCreated) {  // Explorer restarted: the tray icon is gone
+        g.trayAdded = false;
+        TrayAdd();
+        return 0;
+    }
     switch (msg) {
     case WM_PAINT:
         OnPaint();
@@ -2253,6 +2405,11 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         }
         return 0;
     case WM_CLOSE:
+        if (!g.quitting && g.set.trayOnClose && g.trayAdded) {  // keep running for the capture hotkeys
+            HideToTray();
+            return 0;
+        }
+        g.quitting = false;  // a cancelled save prompt below keeps the app running
         if (!ResolveUnsaved()) return 0;  // a delayed capture notices the closed window and aborts
         if (recorder::Active()) {  // finish the recording; the file is kept
             recorder::Stop();
@@ -2261,7 +2418,22 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         }
         DestroyWindow(hwnd);
         return 0;
+    case WM_APP_TRAY:
+        // NOTIFYICON_VERSION_4: LOWORD(lParam) = event, wParam = anchor point (screen coords).
+        switch (LOWORD(lParam)) {
+        case NIN_SELECT:     // left click (version 4 sends this instead of a plain button-up)
+        case NIN_KEYSELECT:  // Enter / Space on the focused icon
+            ShowMainWindow();
+            break;
+        case WM_CONTEXTMENU:
+            if (g.modal == 0) ShowContextMenu({ GET_X_LPARAM(wParam), GET_Y_LPARAM(wParam) }, true);
+            break;
+        default:
+            break;
+        }
+        return 0;
     case WM_DESTROY:
+        TrayRemove();
         UnregisterCaptureHotkeys();
         CloseMedia();
         PostQuitMessage(0);
@@ -2290,7 +2462,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
         if (existing) {
             int n = 0;
             LPWSTR* args = CommandLineToArgvW(GetCommandLineW(), &n);
-            if (args && n > 1 && args[1][0] != L'\0') {
+            const bool trayOnly = args && n > 1 && _wcsicmp(args[1], kTrayArg) == 0;
+            if (args && n > 1 && args[1][0] != L'\0' && !trayOnly) {
                 std::error_code ec;
                 std::wstring full = fs::absolute(fs::path(args[1]), ec).wstring();
                 if (ec) full = args[1];
@@ -2299,8 +2472,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
                 SendMessageTimeoutW(existing, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&cds), SMTO_ABORTIFHUNG, 3000, nullptr);
             }
             if (args) LocalFree(args);
-            if (IsIconic(existing)) ShowWindow(existing, SW_RESTORE);
-            SetForegroundWindow(existing);
+            if (!trayOnly) {  // a normal launch brings the (possibly tray-hidden) window back
+                if (!IsWindowVisible(existing)) ShowWindow(existing, SW_SHOW);
+                if (IsIconic(existing)) ShowWindow(existing, SW_RESTORE);
+                SetForegroundWindow(existing);
+            }
             CloseHandle(instanceMutex);
             return 0;
         }
@@ -2354,14 +2530,20 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     g.videoWnd = CreateWindowExW(0, kVideoClass, nullptr, WS_CHILD | WS_CLIPSIBLINGS, 0, 0, 1, 1,
         g.hwnd, nullptr, hInst, nullptr);
 
-    ShowWindow(g.hwnd, nShow);
-    UpdateWindow(g.hwnd);
-    RegisterCaptureHotkeys();
-
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    const bool startInTray = argv && argc > 1 && _wcsicmp(argv[1], kTrayArg) == 0;
+
+    TrayAdd();
+    if (!startInTray || !g.trayAdded) {
+        ShowWindow(g.hwnd, nShow);
+        UpdateWindow(g.hwnd);
+    }
+    RegisterCaptureHotkeys();
+    if (AutostartEnabled()) SetAutostart(true);  // keep the Run entry pointing at this exe (moved / reinstalled)
+
     if (argv) {
-        if (argc > 1 && argv[1][0] != L'\0') OpenPath(argv[1]);
+        if (argc > 1 && argv[1][0] != L'\0' && !startInTray) OpenPath(argv[1]);
         LocalFree(argv);
     }
 
