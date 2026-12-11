@@ -2355,16 +2355,6 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         }
         return TRUE;
     }
-    case WM_QUERYENDSESSION:
-        return TRUE;
-    case WM_ENDSESSION:
-        // Log-off / shutdown: finalize a running recording so the file stays playable.
-        if (wParam && recorder::Active()) {
-            recorder::Stop();
-            recorder::Result r;
-            recorder::Finish(r);
-        }
-        return 0;
     case WM_APP_REC_DONE:
         if (g.modal > 0 || g.capturing) {  // a menu / dialog / capture overlay is open: handle it afterwards
             SetTimer(hwnd, TIMER_REC_DONE, 200, nullptr);
