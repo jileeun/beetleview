@@ -208,6 +208,7 @@ struct App {
     bool unsaved = false;            // showing a capture that has not been saved to a file
     int modal = 0;                   // >0 while a dialog / menu / message box is open
     std::wstring pendingOpen;        // file forwarded by a second instance
+    std::wstring recNotes;           // captures taken during a recording, reported when it ends
     capture::LastCapture lastCap;
     std::wstring toast;
 };
@@ -1047,7 +1048,7 @@ static void LoadSettings() {
     s.recFpsMp4 = static_cast<int>(RegReadDword(L"RecordFpsMp4", 30));
     if (!ValidFps(s.recFpsMp4)) s.recFpsMp4 = 30;
     s.recFpsGif = static_cast<int>(RegReadDword(L"RecordFpsGif", 15));
-    if (!ValidFps(s.recFpsGif)) s.recFpsGif = 15;
+    if (!ValidFps(s.recFpsGif) || s.recFpsGif > recorder::kMaxGifFps) s.recFpsGif = 15;
     s.recCursor = RegReadDword(L"RecordCursor", 1) != 0;
     s.recClicks = RegReadDword(L"RecordClicks", 1) != 0;
     s.recCountdown = RegReadDword(L"RecordCountdown", 1) != 0;
@@ -1488,6 +1489,19 @@ static bool ResolveUnsaved() {
 }
 
 static void HandleCaptureResult(capture::Image& img) {
+    if (recorder::Active()) {
+        // The window stays hidden while recording: always save to the capture folder (no prompts on top
+        // of the recording) and report it when the recording ends.
+        ComPtr<IWICBitmap> rb;
+        std::wstring path = NewCapturePath();
+        bool saved = SUCCEEDED(g.wic->CreateBitmapFromMemory(img.width, img.height, GUID_WICPixelFormat32bppPBGRA,
+                         img.width * 4, static_cast<UINT>(img.pixels.size() * 4),
+                         reinterpret_cast<BYTE*>(img.pixels.data()), &rb)) &&
+                     SUCCEEDED(SaveImageFile(rb.Get(), path));
+        if (saved && g.set.copyClipboard) CopyImageToClipboard(rb.Get());
+        g.recNotes += saved ? L"\n녹화 중 캡처 저장: " + path : L"\n녹화 중 캡처를 저장하지 못했습니다: " + path;
+        return;
+    }
     if (!ResolveUnsaved()) {  // the previous capture is about to be replaced
         ShowToast(L"저장하지 않은 이전 캡처를 유지하고, 새 캡처는 취소했습니다.");
         return;
@@ -1598,8 +1612,8 @@ static void StartRecording(capture::Mode mode) {
     ro.countdown = g.set.recCountdown;
     const int w = area.right - area.left, h = area.bottom - area.top;
     if (w < 16 || h < 16) return fail(L"녹화 영역이 너무 작습니다 (최소 16 × 16).");
-    if (!g.set.recGif && (w > recorder::kMaxMp4Width || h > recorder::kMaxMp4Height))
-        return fail(L"MP4는 최대 4096 × 2304까지 녹화할 수 있습니다. 영역을 줄이거나 GIF로 바꾸세요.");
+    if (!g.set.recGif && !recorder::Mp4SizeOk(w, h))
+        return fail(L"MP4는 한 변 4096 이하, 전체 4096 × 2304 픽셀 이하만 녹화할 수 있습니다. 영역을 줄이거나 GIF로 바꾸세요.");
 
     std::wstring path = NewTimestampPath(g.set.recordFolder, g.set.recGif ? L".gif" : L".mp4");
     if (!recorder::Begin(area, ro, path, g.hwnd, WM_APP_REC_DONE)) return fail(L"녹화를 시작하지 못했습니다.");
@@ -1611,17 +1625,22 @@ static void OnRecordingDone() {
     if (!recorder::Finish(r)) return;
     RestoreAfterRecording();
     if (r.hr == E_ABORT) {
-        ShowToast(L"녹화를 취소했습니다.");
+        ShowToast(L"녹화를 취소했습니다." + g.recNotes);
+        g.recNotes.clear();
         return;
     }
     if (FAILED(r.hr)) {
         wchar_t buf[160];
         swprintf_s(buf, L"녹화하지 못했습니다 (0x%08X). 영역 크기나 저장 폴더를 확인하세요.", static_cast<unsigned>(r.hr));
-        ShowToast(buf);
+        ShowToast(buf + g.recNotes);
+        g.recNotes.clear();
         return;
     }
     OpenPath(r.path);
-    ShowToast(L"녹화를 저장했습니다 (" + FormatTime(r.seconds) + L"): " + r.path);
+    std::wstring msg = r.hr == S_FALSE ? L"녹화 중 오류로 멈췄지만, 그때까지 녹화한 부분은 저장했습니다 ("
+                                       : L"녹화를 저장했습니다 (";
+    ShowToast(msg + FormatTime(r.seconds) + L"): " + r.path + g.recNotes);
+    g.recNotes.clear();
 }
 
 static void ToggleRecording() {
@@ -1649,6 +1668,7 @@ static void ShowContextMenu(POINT pt) {
 
     const int curFps = g.set.recGif ? g.set.recFpsGif : g.set.recFpsMp4;
     for (int i = 0; i < static_cast<int>(ARRAYSIZE(kFps)); ++i) {
+        if (g.set.recGif && kFps[i] > recorder::kMaxGifFps) continue;  // GIF delays can't go below 20 ms
         std::wstring s = std::to_wstring(kFps[i]) + L" fps";
         AppendMenuW(fps, MF_STRING | (curFps == kFps[i] ? MF_CHECKED : 0), ID_FPS_BASE + i, s.c_str());
     }
@@ -2062,6 +2082,16 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         }
         return TRUE;
     }
+    case WM_QUERYENDSESSION:
+        return TRUE;
+    case WM_ENDSESSION:
+        // Log-off / shutdown: finalize a running recording so the file stays playable.
+        if (wParam && recorder::Active()) {
+            recorder::Stop();
+            recorder::Result r;
+            recorder::Finish(r);
+        }
+        return 0;
     case WM_APP_REC_DONE:
         OnRecordingDone();
         return 0;

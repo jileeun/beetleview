@@ -19,7 +19,8 @@ struct Options {
 };
 
 struct Result {
-    HRESULT hr = E_FAIL;      // S_OK, E_ABORT (cancelled during countdown) or an error
+    HRESULT hr = E_FAIL;      // S_OK, S_FALSE (an error stopped it early; what was recorded is saved),
+                              // E_ABORT (cancelled / nothing recorded) or an error
     std::wstring path;
     double seconds = 0;       // recorded length (pauses excluded)
 };
@@ -37,8 +38,17 @@ void Stop();            // ends the session asynchronously (cancels during the c
 // Returns false if there was no session.
 bool Finish(Result& out);
 
-// Largest size the MP4 encoder is expected to accept.
-constexpr int kMaxMp4Width = 4096;
-constexpr int kMaxMp4Height = 2304;
+// Largest frame the MP4 (H.264 level 5.1) encoder is expected to accept: up to 4096 px on a side
+// and 4096 x 2304 pixels in total, so portrait 4K / 1440p monitors fit too.
+constexpr int kMaxMp4Side = 4096;
+constexpr long long kMaxMp4Pixels = 4096LL * 2304;
+inline bool Mp4SizeOk(int w, int h) {
+    w &= ~1;  // the recorder crops to even sizes
+    h &= ~1;
+    return w <= kMaxMp4Side && h <= kMaxMp4Side && static_cast<long long>(w) * h <= kMaxMp4Pixels;
+}
+
+// GIF frame delays are whole 1/100 s (minimum 2), so GIF recording is capped at 50 fps.
+constexpr int kMaxGifFps = 50;
 
 }  // namespace recorder

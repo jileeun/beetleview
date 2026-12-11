@@ -19,6 +19,7 @@
 #include <mfreadwrite.h>
 #include <wincodec.h>
 #include <wrl/client.h>
+#include <shellscalingapi.h>
 
 #include <algorithm>
 #include <atomic>
@@ -36,6 +37,7 @@
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
+#pragma comment(lib, "shcore.lib")
 
 #ifndef WDA_EXCLUDEFROMCAPTURE
 #define WDA_EXCLUDEFROMCAPTURE 0x00000011
@@ -342,7 +344,8 @@ void Worker(Session* ss) {
 
     const RECT area = ss->area;
     const bool mp4 = ss->opt.format == Format::Mp4;
-    const int fps = std::clamp(ss->opt.fps, 1, 60);
+    // GIF delays are whole 1/100 s with a 2/100 s floor, so GIF tops out at 50 fps.
+    const int fps = std::clamp(ss->opt.fps, 1, mp4 ? 60 : kMaxGifFps);
     Grabber grab;
     Mp4Writer mw;
     GifWriter gw;
@@ -419,7 +422,15 @@ void Worker(Session* ss) {
             }
         }
         endT = std::max<LONGLONG>(lastT, 0) + 10000000LL / fps;
-        if (SUCCEEDED(hr)) hr = mp4 ? mw.Close() : gw.Close(endT);
+        if (lastT < 0) {
+            hr = E_ABORT;  // stopped before the first frame (e.g. paused while the encoder started): nothing to keep
+        } else if (SUCCEEDED(hr)) {
+            hr = mp4 ? mw.Close() : gw.Close(endT);
+        } else {
+            // A write failed after frames were recorded: keep what we have (S_FALSE = partial).
+            HRESULT closeHr = mp4 ? mw.Close() : gw.Close(endT);
+            hr = SUCCEEDED(closeHr) ? S_FALSE : hr;
+        }
     }
 
     if (FAILED(hr)) {  // cancelled or failed: don't leave a broken file behind
@@ -708,7 +719,9 @@ bool Begin(const RECT& area, const Options& opt, const std::wstring& path, HWND 
     s->path = path;
     s->notify = notify;
     s->doneMsg = doneMsg;
-    s->dpi = GetDpiForSystem() / 96.0f;
+    UINT dx = 96, dy = 96;
+    if (FAILED(GetDpiForMonitor(MonitorFromRect(&area, MONITOR_DEFAULTTONEAREST), MDT_EFFECTIVE_DPI, &dx, &dy))) dx = GetDpiForSystem();
+    s->dpi = dx / 96.0f;  // size the bar / countdown for the monitor being recorded
     s->stopEvt = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     s->goEvt = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     s->font = CreateFontW(-Px(14), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
@@ -776,7 +789,7 @@ bool Begin(const RECT& area, const Options& opt, const std::wstring& path, HWND 
 bool Active() { return s != nullptr; }
 
 void TogglePause() {
-    if (!s || s->state != State::Recording) return;
+    if (!s || s->state != State::Recording || !s->live) return;  // nothing to pause while the encoder starts
     s->paused = !s->paused;
     RefreshUi();
 }
