@@ -22,6 +22,7 @@ struct Options {
     int fixedW = 640;
     int fixedH = 480;
     HWND activeWindow = nullptr;  // ActiveWindow mode: window to capture (null = current foreground)
+    bool forRecording = false;    // overlay hint text talks about recording instead of capturing
 };
 
 // 32-bit premultiplied BGRA, top-down rows.
@@ -42,6 +43,11 @@ struct LastCapture {
 // Runs a capture. Interactive modes show a full-screen overlay and run a modal loop.
 // Returns false when cancelled or on failure.
 bool Run(Mode mode, const Options& opt, Image& out, LastCapture& last);
+
+// Lets the user pick an area without capturing it (used to choose what to record).
+// FullScreen = the monitor under the cursor, ActiveWindow = opt.activeWindow / foreground window,
+// Region / WindowSelect / FixedRegion = interactive overlay. Returns false when cancelled.
+bool SelectArea(Mode mode, const Options& opt, RECT& screenRect);
 
 // Redoes the previous capture (same area / mode) without interaction.
 bool Repeat(const LastCapture& last, const Options& opt, Image& out);

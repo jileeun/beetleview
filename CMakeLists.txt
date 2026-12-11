@@ -5,7 +5,7 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 add_executable(BeetleView WIN32
-    src/main.cpp src/capture.cpp src/capture.h src/version.h src/beetleview.rc)
+    src/main.cpp src/capture.cpp src/capture.h src/recorder.cpp src/recorder.h src/version.h src/beetleview.rc)
 
 target_compile_definitions(BeetleView PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
 
@@ -14,4 +14,4 @@ if(MSVC)
 endif()
 
 target_link_libraries(BeetleView PRIVATE
-    d2d1 dwrite windowscodecs mfplat mfuuid shlwapi ole32 oleaut32 shell32 user32 gdi32 dwmapi advapi32)
+    d2d1 dwrite windowscodecs mfplat mfreadwrite mfuuid winmm shlwapi ole32 oleaut32 shell32 user32 gdi32 dwmapi advapi32)

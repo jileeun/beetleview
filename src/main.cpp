@@ -27,6 +27,7 @@
 #include <knownfolders.h>
 
 #include "capture.h"
+#include "recorder.h"
 #include "version.h"
 
 #include <algorithm>
@@ -63,9 +64,11 @@ constexpr UINT WM_APP_MEDIA = WM_APP + 1;        // wParam = MF event, lParam = 
 constexpr UINT WM_APP_VIDEO_CLICK = WM_APP + 2;
 constexpr UINT WM_APP_VIDEO_DBLCLK = WM_APP + 3;
 constexpr UINT WM_APP_OPEN_PENDING = WM_APP + 4;  // open g.pendingOpen (forwarded by another instance)
+constexpr UINT WM_APP_REC_DONE = WM_APP + 5;      // the screen recorder finished (call recorder::Finish)
 constexpr UINT_PTR TIMER_GIF = 1;
 constexpr UINT_PTR TIMER_VIDEO_UI = 2;
 constexpr UINT_PTR TIMER_TOAST = 3;
+constexpr UINT_PTR TIMER_REC_DONE = 4;  // retry WM_APP_REC_DONE once a menu / dialog / capture has closed
 
 // Context menu commands
 enum : UINT {
@@ -74,11 +77,15 @@ enum : UINT {
     ID_CAP_REPEAT,
     ID_OPT_CURSOR, ID_OPT_HIDE, ID_OPT_AUTOSAVE, ID_OPT_CLIPBOARD, ID_OPEN_FOLDER, ID_CHANGE_FOLDER,
     ID_COPY, ID_SAVEAS, ID_FULLSCREEN, ID_HELP, ID_HOME, ID_ABOUT,
+    ID_REC_FULL, ID_REC_REGION, ID_REC_WINDOW, ID_REC_FIXED, ID_REC_STOP, ID_REC_PAUSE,
+    ID_REC_MP4, ID_REC_GIF, ID_REC_CURSOR, ID_REC_CLICKS, ID_REC_COUNTDOWN, ID_REC_OPEN_FOLDER, ID_REC_CHANGE_FOLDER,
     ID_DELAY_BASE = 200,   // + index into kDelays
     ID_FIXED_BASE = 220,   // + index into kFixedSizes
+    ID_FPS_BASE = 240,     // + index into kFps
 };
 
 static const int kDelays[] = { 0, 3, 5, 10 };
+static const int kFps[] = { 10, 15, 24, 30, 60 };
 static const SIZE kFixedSizes[] = { { 320, 240 }, { 640, 480 }, { 800, 600 }, { 1024, 768 }, { 1280, 720 }, { 1920, 1080 } };
 
 enum class MediaKind { None, Image, Gif, Video };
@@ -91,6 +98,13 @@ struct Settings {
     bool includeCursor = false;
     int fixedW = 640, fixedH = 480;
     std::wstring saveFolder;
+    // Screen recording
+    bool recGif = false;             // false = MP4
+    int recFpsMp4 = 30, recFpsGif = 15;
+    bool recCursor = true;
+    bool recClicks = true;
+    bool recCountdown = true;
+    std::wstring recordFolder;
 };
 
 struct GifFrameInfo {
@@ -195,6 +209,7 @@ struct App {
     bool unsaved = false;            // showing a capture that has not been saved to a file
     int modal = 0;                   // >0 while a dialog / menu / message box is open
     std::wstring pendingOpen;        // file forwarded by a second instance
+    std::wstring recNotes;           // captures taken during a recording, reported when it ends
     capture::LastCapture lastCap;
     std::wstring toast;
 };
@@ -874,6 +889,7 @@ static const wchar_t* kHelpText =
     L"동영상 탐색  ← / → (5초)  ·  볼륨  ↑ / ↓ · 휠  ·  음소거  M\n"
     L"전체 화면  F · 더블클릭  ·  나가기  Esc\n"
     L"화면 캡처  PrtSc 전체 · Alt+PrtSc 활성 창 · Shift+PrtSc 영역\n"
+    L"화면 녹화  Ctrl+R 영역 녹화  ·  녹화 중: F9 중지 · Shift+F9 일시정지\n"
     L"클립보드 복사  Ctrl+C  ·  저장  Ctrl+S  ·  처음 화면  Ctrl+N  ·  메뉴  우클릭\n"
     L"도움말  F1";
 
@@ -1005,6 +1021,19 @@ static std::wstring DefaultCaptureFolder() {
     return dir + L"\\BeetleView";
 }
 
+static std::wstring DefaultRecordFolder() {
+    std::wstring dir;
+    PWSTR p = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Videos, 0, nullptr, &p))) dir = p;
+    CoTaskMemFree(p);
+    if (dir.empty()) return DefaultCaptureFolder();
+    return dir + L"\\BeetleView";
+}
+
+static bool ValidFps(int v) {
+    return std::find(std::begin(kFps), std::end(kFps), v) != std::end(kFps);
+}
+
 static void LoadSettings() {
     Settings& s = g.set;
     s.delaySec = std::clamp(static_cast<int>(RegReadDword(L"CaptureDelay", 0)), 0, 60);
@@ -1016,6 +1045,16 @@ static void LoadSettings() {
     s.fixedH = std::clamp(static_cast<int>(RegReadDword(L"FixedHeight", 480)), 16, 16384);
     s.saveFolder = RegReadString(L"SaveFolder");
     if (s.saveFolder.empty()) s.saveFolder = DefaultCaptureFolder();
+    s.recGif = RegReadDword(L"RecordFormat", 0) == 1;
+    s.recFpsMp4 = static_cast<int>(RegReadDword(L"RecordFpsMp4", 30));
+    if (!ValidFps(s.recFpsMp4)) s.recFpsMp4 = 30;
+    s.recFpsGif = static_cast<int>(RegReadDword(L"RecordFpsGif", 15));
+    if (!ValidFps(s.recFpsGif) || s.recFpsGif > recorder::kMaxGifFps) s.recFpsGif = 15;
+    s.recCursor = RegReadDword(L"RecordCursor", 1) != 0;
+    s.recClicks = RegReadDword(L"RecordClicks", 1) != 0;
+    s.recCountdown = RegReadDword(L"RecordCountdown", 1) != 0;
+    s.recordFolder = RegReadString(L"RecordFolder");
+    if (s.recordFolder.empty()) s.recordFolder = DefaultRecordFolder();
 }
 
 static void SaveSettings() {
@@ -1028,6 +1067,13 @@ static void SaveSettings() {
     RegWriteDword(L"FixedWidth", static_cast<DWORD>(s.fixedW));
     RegWriteDword(L"FixedHeight", static_cast<DWORD>(s.fixedH));
     RegWriteString(L"SaveFolder", s.saveFolder);
+    RegWriteDword(L"RecordFormat", s.recGif ? 1 : 0);
+    RegWriteDword(L"RecordFpsMp4", static_cast<DWORD>(s.recFpsMp4));
+    RegWriteDword(L"RecordFpsGif", static_cast<DWORD>(s.recFpsGif));
+    RegWriteDword(L"RecordCursor", s.recCursor);
+    RegWriteDword(L"RecordClicks", s.recClicks);
+    RegWriteDword(L"RecordCountdown", s.recCountdown);
+    RegWriteString(L"RecordFolder", s.recordFolder);
 }
 
 // ---------------------------------------------------------------------------
@@ -1226,16 +1272,17 @@ static std::wstring TimestampName() {
     return buf;
 }
 
-// New capture file path in the save folder, e.g. "2026-12-11 23 05 03.png" (" (2)" appended if taken).
-static std::wstring NewCapturePath() {
-    const std::wstring& dir = g.set.saveFolder;
+// New file path in `dir`, e.g. "2026-12-11 23 05 03.png" (" (2)" appended if taken).
+static std::wstring NewTimestampPath(const std::wstring& dir, const wchar_t* ext) {
     SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
     std::wstring base = TimestampName();
-    std::wstring p = dir + L"\\" + base + L".png";
+    std::wstring p = dir + L"\\" + base + ext;
     for (int i = 2; GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES; ++i)
-        p = dir + L"\\" + base + L" (" + std::to_wstring(i) + L").png";
+        p = dir + L"\\" + base + L" (" + std::to_wstring(i) + L")" + ext;
     return p;
 }
+
+static std::wstring NewCapturePath() { return NewTimestampPath(g.set.saveFolder, L".png"); }
 
 // Shows a Save As dialog for `src` and writes the file. Returns true and the path when saved.
 static bool SaveWithDialog(IWICBitmapSource* src, std::wstring& savedPath) {
@@ -1302,16 +1349,17 @@ static void SaveAsDialog() {
     ShowToast(L"저장했습니다: " + path);
 }
 
-static void ChangeSaveFolder() {
+// Lets the user pick a folder for `folder` (capture or recording output).
+static void ChangeFolder(std::wstring& folder, const wchar_t* title, const wchar_t* toastPrefix) {
     ComPtr<IFileOpenDialog> dlg;
     if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg)))) return;
     DWORD flags = 0;
     dlg->GetOptions(&flags);
     dlg->SetOptions(flags | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
-    dlg->SetTitle(L"캡처 저장 폴더 선택");
+    dlg->SetTitle(title);
     ComPtr<IShellItem> cur;
-    SHCreateDirectoryExW(nullptr, g.set.saveFolder.c_str(), nullptr);
-    if (SUCCEEDED(SHCreateItemFromParsingName(g.set.saveFolder.c_str(), nullptr, IID_PPV_ARGS(&cur))))
+    SHCreateDirectoryExW(nullptr, folder.c_str(), nullptr);
+    if (SUCCEEDED(SHCreateItemFromParsingName(folder.c_str(), nullptr, IID_PPV_ARGS(&cur))))
         dlg->SetFolder(cur.Get());
     {
         ModalScope modal;
@@ -1320,10 +1368,10 @@ static void ChangeSaveFolder() {
     ComPtr<IShellItem> item;
     PWSTR p = nullptr;
     if (FAILED(dlg->GetResult(&item)) || FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &p))) return;
-    g.set.saveFolder = p;
+    folder = p;
     CoTaskMemFree(p);
     SaveSettings();
-    ShowToast(L"캡처 저장 폴더: " + g.set.saveFolder);
+    ShowToast(toastPrefix + folder);
 }
 
 // ---------------------------------------------------------------------------
@@ -1442,6 +1490,19 @@ static bool ResolveUnsaved() {
 }
 
 static void HandleCaptureResult(capture::Image& img) {
+    if (recorder::Active()) {
+        // The window stays hidden while recording: always save to the capture folder (no prompts on top
+        // of the recording) and report it when the recording ends.
+        ComPtr<IWICBitmap> rb;
+        std::wstring path = NewCapturePath();
+        bool saved = SUCCEEDED(g.wic->CreateBitmapFromMemory(img.width, img.height, GUID_WICPixelFormat32bppPBGRA,
+                         img.width * 4, static_cast<UINT>(img.pixels.size() * 4),
+                         reinterpret_cast<BYTE*>(img.pixels.data()), &rb)) &&
+                     SUCCEEDED(SaveImageFile(rb.Get(), path));
+        if (saved && g.set.copyClipboard) CopyImageToClipboard(rb.Get());
+        g.recNotes += saved ? L"\n녹화 중 캡처 저장: " + path : L"\n녹화 중 캡처를 저장하지 못했습니다: " + path;
+        return;
+    }
     if (!ResolveUnsaved()) {  // the previous capture is about to be replaced
         ShowToast(L"저장하지 않은 이전 캡처를 유지하고, 새 캡처는 취소했습니다.");
         return;
@@ -1505,10 +1566,91 @@ static void DoCapture(capture::Mode mode, bool repeat) {
     capture::Image img;
     bool ok = repeat ? capture::Repeat(g.lastCap, opt, img) : capture::Run(mode, opt, img, g.lastCap);
 
-    if (hide || (ok && !wasShown)) ShowWindow(g.hwnd, IsIconic(g.hwnd) ? SW_RESTORE : SW_SHOW);
-    if (hide || ok) SetForegroundWindow(g.hwnd);
+    const bool recording = recorder::Active();  // keep the window out of an ongoing recording
+    // While recording, only undo our own hiding; don't pop a hidden window into the recording.
+    if (hide || (!recording && ok && !wasShown)) ShowWindow(g.hwnd, IsIconic(g.hwnd) ? SW_RESTORE : SW_SHOW);
+    if (hide || (!recording && ok)) SetForegroundWindow(g.hwnd);
     if (ok) HandleCaptureResult(img);
     g.capturing = false;
+}
+
+// ---------------------------------------------------------------------------
+// Screen recording
+// ---------------------------------------------------------------------------
+static void RestoreAfterRecording() {
+    if (!IsWindowVisible(g.hwnd) || IsIconic(g.hwnd)) ShowWindow(g.hwnd, IsIconic(g.hwnd) ? SW_RESTORE : SW_SHOW);
+    SetForegroundWindow(g.hwnd);
+}
+
+// Picks the area (FullScreen = monitor under the cursor), then starts the countdown and recording.
+static void StartRecording(capture::Mode mode) {
+    if (g.capturing || recorder::Active()) return;
+    g.capturing = true;
+    const bool wasShown = IsWindowVisible(g.hwnd) && !IsIconic(g.hwnd);
+    const bool hide = g.set.hideWindow && wasShown;
+    if (hide) ShowWindow(g.hwnd, SW_HIDE);
+    if (!PumpFor(150)) {
+        g.capturing = false;
+        return;
+    }
+    capture::Options opt;
+    opt.fixedW = g.set.fixedW;
+    opt.fixedH = g.set.fixedH;
+    opt.forRecording = true;
+    RECT area{};
+    const bool picked = capture::SelectArea(mode, opt, area);
+    g.capturing = false;
+    auto fail = [&](const std::wstring& msg) {
+        if (hide) RestoreAfterRecording();
+        if (!msg.empty()) ShowToast(msg);
+    };
+    if (!picked) return fail(L"");
+
+    recorder::Options ro;
+    ro.format = g.set.recGif ? recorder::Format::Gif : recorder::Format::Mp4;
+    ro.fps = g.set.recGif ? g.set.recFpsGif : g.set.recFpsMp4;
+    ro.cursor = g.set.recCursor;
+    ro.clicks = g.set.recClicks;
+    ro.countdown = g.set.recCountdown;
+    const int w = area.right - area.left, h = area.bottom - area.top;
+    if (w < 16 || h < 16) return fail(L"녹화 영역이 너무 작습니다 (최소 16 × 16).");
+    if (!g.set.recGif && !recorder::Mp4SizeOk(w, h))
+        return fail(L"MP4는 한 변 4096 이하, 전체 4096 × 2304 픽셀 이하만 녹화할 수 있습니다. 영역을 줄이거나 GIF로 바꾸세요.");
+
+    std::wstring path = NewTimestampPath(g.set.recordFolder, g.set.recGif ? L".gif" : L".mp4");
+    if (!recorder::Begin(area, ro, path, g.hwnd, WM_APP_REC_DONE)) return fail(L"녹화를 시작하지 못했습니다.");
+}
+
+// The recorder posted WM_APP_REC_DONE: collect the result and show the recording.
+static void OnRecordingDone() {
+    recorder::Result r;
+    if (!recorder::Finish(r)) return;
+    RestoreAfterRecording();
+    if (r.hr == E_ABORT) {
+        ShowToast(L"녹화를 취소했습니다." + g.recNotes);
+        g.recNotes.clear();
+        return;
+    }
+    if (FAILED(r.hr)) {
+        wchar_t buf[160];
+        swprintf_s(buf, L"녹화하지 못했습니다 (0x%08X). 영역 크기나 저장 폴더를 확인하세요.", static_cast<unsigned>(r.hr));
+        ShowToast(buf + g.recNotes);
+        g.recNotes.clear();
+        return;
+    }
+    OpenPath(r.path);  // may be declined (unsaved-capture prompt cancelled)
+    const bool shown = g.fileIndex >= 0 && g.fileIndex < static_cast<int>(g.files.size()) &&
+                       _wcsicmp(fs::path(g.files[g.fileIndex]).filename().c_str(), fs::path(r.path).filename().c_str()) == 0;
+    if (!shown) g.recNotes += L"\n(녹화 파일은 열지 않았습니다. 녹화 폴더에서 열 수 있습니다)";
+    std::wstring msg = r.hr == S_FALSE ? L"녹화 중 오류로 멈췄지만, 그때까지 녹화한 부분은 저장했습니다 ("
+                                       : L"녹화를 저장했습니다 (";
+    ShowToast(msg + FormatTime(r.seconds) + L"): " + r.path + g.recNotes);
+    g.recNotes.clear();
+}
+
+static void ToggleRecording() {
+    if (recorder::Active()) recorder::Stop();
+    else StartRecording(capture::Mode::Region);
 }
 
 // ---------------------------------------------------------------------------
@@ -1517,6 +1659,34 @@ static void DoCapture(capture::Mode mode, bool repeat) {
 static void ShowContextMenu(POINT pt) {
     HMENU menu = CreatePopupMenu(), cap = CreatePopupMenu(), opt = CreatePopupMenu();
     HMENU delay = CreatePopupMenu(), fixed = CreatePopupMenu();
+    HMENU rec = CreatePopupMenu(), recOpt = CreatePopupMenu(), fps = CreatePopupMenu();
+
+    const bool recActive = recorder::Active();
+    const UINT recIdle = recActive ? MF_GRAYED : 0;
+    AppendMenuW(rec, MF_STRING | recIdle, ID_REC_FULL, L"전체 화면 (모니터)");
+    AppendMenuW(rec, MF_STRING | recIdle, ID_REC_REGION, L"영역\tCtrl+R");
+    AppendMenuW(rec, MF_STRING | recIdle, ID_REC_WINDOW, L"창 선택");
+    AppendMenuW(rec, MF_STRING | recIdle, ID_REC_FIXED, L"고정 영역");
+    AppendMenuW(rec, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(rec, MF_STRING | (recActive ? 0 : MF_GRAYED), ID_REC_PAUSE, L"일시정지 / 계속\tShift+F9");
+    AppendMenuW(rec, MF_STRING | (recActive ? 0 : MF_GRAYED), ID_REC_STOP, L"녹화 중지\tF9");
+
+    const int curFps = g.set.recGif ? g.set.recFpsGif : g.set.recFpsMp4;
+    for (int i = 0; i < static_cast<int>(ARRAYSIZE(kFps)); ++i) {
+        if (g.set.recGif && kFps[i] > recorder::kMaxGifFps) continue;  // GIF delays can't go below 20 ms
+        std::wstring s = std::to_wstring(kFps[i]) + L" fps";
+        AppendMenuW(fps, MF_STRING | (curFps == kFps[i] ? MF_CHECKED : 0), ID_FPS_BASE + i, s.c_str());
+    }
+    AppendMenuW(recOpt, MF_STRING | (g.set.recGif ? 0 : MF_CHECKED), ID_REC_MP4, L"MP4 (H.264)");
+    AppendMenuW(recOpt, MF_STRING | (g.set.recGif ? MF_CHECKED : 0), ID_REC_GIF, L"GIF 애니메이션");
+    AppendMenuW(recOpt, MF_POPUP, reinterpret_cast<UINT_PTR>(fps), g.set.recGif ? L"프레임 속도 (GIF)" : L"프레임 속도 (MP4)");
+    AppendMenuW(recOpt, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(recOpt, MF_STRING | (g.set.recCursor ? MF_CHECKED : 0), ID_REC_CURSOR, L"마우스 커서 포함");
+    AppendMenuW(recOpt, MF_STRING | (g.set.recClicks ? MF_CHECKED : 0), ID_REC_CLICKS, L"마우스 클릭 강조");
+    AppendMenuW(recOpt, MF_STRING | (g.set.recCountdown ? MF_CHECKED : 0), ID_REC_COUNTDOWN, L"시작 전 카운트다운 (3초)");
+    AppendMenuW(recOpt, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(recOpt, MF_STRING, ID_REC_OPEN_FOLDER, L"녹화 폴더 열기");
+    AppendMenuW(recOpt, MF_STRING, ID_REC_CHANGE_FOLDER, L"녹화 폴더 변경...");
 
     AppendMenuW(cap, MF_STRING, ID_CAP_FULL, L"전체 화면\tPrtSc");
     AppendMenuW(cap, MF_STRING, ID_CAP_ACTIVE, L"활성 창\tAlt+PrtSc");
@@ -1556,6 +1726,8 @@ static void ShowContextMenu(POINT pt) {
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(cap), L"화면 캡처");
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(opt), L"캡처 옵션");
+    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(rec), recActive ? L"화면 녹화 (녹화 중)" : L"화면 녹화");
+    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(recOpt), L"녹화 옵션");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING | imageFlag, ID_COPY, L"클립보드에 복사\tCtrl+C");
     AppendMenuW(menu, MF_STRING | imageFlag, ID_SAVEAS, L"다른 이름으로 저장...\tCtrl+S");
@@ -1586,7 +1758,7 @@ static void GoHome() {
 
 static void ShowAbout() {
     std::wstring text = L"BeetleView (비틀뷰)\n버전 " BEETLEVIEW_VERSION_WSTRING
-        L"\n\n이미지 · GIF · 동영상 뷰어 + 화면 캡처\nhttps://github.com/jileeun/beetleview";
+        L"\n\n이미지 · GIF · 동영상 뷰어 + 화면 캡처 · 녹화\nhttps://github.com/jileeun/beetleview";
     ModalScope modal;
     MessageBoxW(g.hwnd, text.c_str(), L"BeetleView 정보", MB_OK | MB_ICONINFORMATION);
 }
@@ -1603,8 +1775,29 @@ static void OnCommand(UINT id) {
         SaveSettings();
         return;
     }
+    if (id >= ID_FPS_BASE && id < ID_FPS_BASE + ARRAYSIZE(kFps)) {
+        (g.set.recGif ? g.set.recFpsGif : g.set.recFpsMp4) = kFps[id - ID_FPS_BASE];
+        SaveSettings();
+        return;
+    }
     switch (id) {
     case ID_OPEN: ShowOpenDialog(); break;
+    case ID_REC_FULL: StartRecording(capture::Mode::FullScreen); break;
+    case ID_REC_REGION: StartRecording(capture::Mode::Region); break;
+    case ID_REC_WINDOW: StartRecording(capture::Mode::WindowSelect); break;
+    case ID_REC_FIXED: StartRecording(capture::Mode::FixedRegion); break;
+    case ID_REC_STOP: recorder::Stop(); break;
+    case ID_REC_PAUSE: recorder::TogglePause(); break;
+    case ID_REC_MP4: g.set.recGif = false; SaveSettings(); break;
+    case ID_REC_GIF: g.set.recGif = true; SaveSettings(); break;
+    case ID_REC_CURSOR: g.set.recCursor = !g.set.recCursor; SaveSettings(); break;
+    case ID_REC_CLICKS: g.set.recClicks = !g.set.recClicks; SaveSettings(); break;
+    case ID_REC_COUNTDOWN: g.set.recCountdown = !g.set.recCountdown; SaveSettings(); break;
+    case ID_REC_OPEN_FOLDER:
+        SHCreateDirectoryExW(nullptr, g.set.recordFolder.c_str(), nullptr);
+        ShellExecuteW(g.hwnd, L"open", g.set.recordFolder.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        break;
+    case ID_REC_CHANGE_FOLDER: ChangeFolder(g.set.recordFolder, L"녹화 저장 폴더 선택", L"녹화 저장 폴더: "); break;
     case ID_CAP_FULL: DoCapture(capture::Mode::FullScreen, false); break;
     case ID_CAP_ACTIVE: DoCapture(capture::Mode::ActiveWindow, false); break;
     case ID_CAP_WINDOW: DoCapture(capture::Mode::WindowSelect, false); break;
@@ -1621,7 +1814,7 @@ static void OnCommand(UINT id) {
         SHCreateDirectoryExW(nullptr, g.set.saveFolder.c_str(), nullptr);
         ShellExecuteW(g.hwnd, L"open", g.set.saveFolder.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         break;
-    case ID_CHANGE_FOLDER: ChangeSaveFolder(); break;
+    case ID_CHANGE_FOLDER: ChangeFolder(g.set.saveFolder, L"캡처 저장 폴더 선택", L"캡처 저장 폴더: "); break;
     case ID_COPY: CopyCurrentImage(); break;
     case ID_SAVEAS: SaveAsDialog(); break;
     case ID_FULLSCREEN: ToggleFullscreen(); break;
@@ -1685,6 +1878,7 @@ static void OnKey(WPARAM vk) {
     case 'C': if (ctrl) CopyCurrentImage(); break;
     case 'S': if (ctrl) SaveAsDialog(); break;
     case 'N': if (ctrl) GoHome(); break;
+    case 'R': if (ctrl) ToggleRecording(); break;
     case VK_LEFT: if (video) SeekBy(-5); else Navigate(-1); break;
     case VK_RIGHT: if (video) SeekBy(5); else Navigate(1); break;
     case VK_PRIOR: case VK_BACK: Navigate(-1); break;
@@ -1843,6 +2037,9 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             RECT rc = ClientRect();
             RECT bar{ 0, rc.bottom - static_cast<LONG>(BarHeight()), rc.right, rc.bottom };
             InvalidateRect(hwnd, &bar, FALSE);
+        } else if (wParam == TIMER_REC_DONE) {
+            KillTimer(hwnd, TIMER_REC_DONE);
+            PostMessageW(hwnd, WM_APP_REC_DONE, 0, 0);
         } else if (wParam == TIMER_TOAST) {
             KillTimer(hwnd, TIMER_TOAST);
             g.toast.clear();
@@ -1893,6 +2090,23 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         }
         return TRUE;
     }
+    case WM_QUERYENDSESSION:
+        return TRUE;
+    case WM_ENDSESSION:
+        // Log-off / shutdown: finalize a running recording so the file stays playable.
+        if (wParam && recorder::Active()) {
+            recorder::Stop();
+            recorder::Result r;
+            recorder::Finish(r);
+        }
+        return 0;
+    case WM_APP_REC_DONE:
+        if (g.modal > 0 || g.capturing) {  // a menu / dialog / capture overlay is open: handle it afterwards
+            SetTimer(hwnd, TIMER_REC_DONE, 200, nullptr);
+            return 0;
+        }
+        OnRecordingDone();
+        return 0;
     case WM_APP_OPEN_PENDING:
         if (!g.pendingOpen.empty()) {
             std::wstring p;
@@ -1927,6 +2141,11 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         return 0;
     case WM_CLOSE:
         if (!ResolveUnsaved()) return 0;  // a delayed capture notices the closed window and aborts
+        if (recorder::Active()) {  // finish the recording; the file is kept
+            recorder::Stop();
+            recorder::Result r;
+            recorder::Finish(r);
+        }
         DestroyWindow(hwnd);
         return 0;
     case WM_DESTROY:
