@@ -726,7 +726,10 @@ static void BuildFileList(const std::wstring& input) {
     }
 }
 
+static bool ResolveUnsaved(bool allowCancel);
+
 static void OpenPath(const std::wstring& path) {
+    if (!ResolveUnsaved(true)) return;
     BuildFileList(path);
     LoadCurrent();
 }
@@ -1094,13 +1097,18 @@ static HRESULT EncodeImage(IWICBitmapSource* src, IStream* stream, const GUID& c
     return enc->Commit();
 }
 
+// Encodes to a temporary file next to `path` and replaces `path` only on success,
+// so a failed save never destroys an existing file.
 static HRESULT SaveImageFile(IWICBitmapSource* src, const std::wstring& path) {
+    const std::wstring tmp = path + L".beetleview-tmp";
     ComPtr<IWICStream> stream;
     HR(g.wic->CreateStream(&stream));
-    HR(stream->InitializeFromFilename(path.c_str(), GENERIC_WRITE));
+    HR(stream->InitializeFromFilename(tmp.c_str(), GENERIC_WRITE));
     HRESULT hr = EncodeImage(src, stream.Get(), ContainerForPath(path));
     stream.Reset();
-    if (FAILED(hr)) DeleteFileW(path.c_str());
+    if (SUCCEEDED(hr) && !MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        hr = HRESULT_FROM_WIN32(GetLastError());
+    if (FAILED(hr)) DeleteFileW(tmp.c_str());
     return hr;
 }
 
@@ -1237,8 +1245,14 @@ static void SaveAsDialog() {
     if (FAILED(dlg->GetResult(&item)) || FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &p))) return;
     std::wstring path = p;
     CoTaskMemFree(p);
+    // Only PNG / JPEG / BMP are written: make the extension match the content.
+    std::wstring ext = ToLower(fs::path(path).extension().wstring());
+    if (ext != L".png" && ext != L".jpg" && ext != L".jpeg" && ext != L".bmp") path += L".png";
     if (SUCCEEDED(SaveImageFile(src.Get(), path))) {
-        if (g.unsaved) OpenPath(path);
+        if (g.unsaved) {
+            g.unsaved = false;  // it is on disk now; show it as a normal file
+            OpenPath(path);
+        }
         ShowToast(L"저장했습니다: " + path);
     } else {
         ShowToast(L"저장하지 못했습니다: " + path);
@@ -1355,7 +1369,32 @@ static void ShowUnsavedImage(const ComPtr<IWICBitmap>& bmp) {
     Invalidate();
 }
 
+// If an unsaved capture is on screen, asks whether to save it before it is replaced.
+// Returns false if the user cancelled (only offered when allowCancel).
+static bool ResolveUnsaved(bool allowCancel) {
+    if (!g.unsaved || !g.image) return true;
+    int r;
+    {
+        ModalScope modal;
+        r = MessageBoxW(g.hwnd,
+            (L"저장하지 않은 캡처가 있습니다.\n캡처 폴더에 저장할까요?\n\n" + g.set.saveFolder).c_str(),
+            kAppName, (allowCancel ? MB_YESNOCANCEL : MB_YESNO) | MB_ICONQUESTION);
+    }
+    if (r == IDCANCEL) return false;
+    if (r == IDYES) {
+        std::wstring path = NewCapturePath();
+        if (FAILED(SaveImageFile(g.image.Get(), path))) {
+            ModalScope modal;
+            MessageBoxW(g.hwnd, (L"저장하지 못했습니다:\n" + path).c_str(), kAppName, MB_OK | MB_ICONERROR);
+            if (allowCancel) return false;
+        }
+    }
+    g.unsaved = false;
+    return true;
+}
+
 static void HandleCaptureResult(capture::Image& img) {
+    ResolveUnsaved(false);  // the previous capture is about to be replaced
     ComPtr<IWICBitmap> bmp;
     if (FAILED(g.wic->CreateBitmapFromMemory(img.width, img.height, GUID_WICPixelFormat32bppPBGRA, img.width * 4,
             static_cast<UINT>(img.pixels.size() * 4), reinterpret_cast<BYTE*>(img.pixels.data()), &bmp))) {
@@ -1395,10 +1434,15 @@ static void DoCapture(capture::Mode mode, bool repeat) {
     opt.fixedW = g.set.fixedW;
     opt.fixedH = g.set.fixedH;
     // Decide the "active window" before hiding: hiding hands activation to an arbitrary window.
-    if (mode == capture::Mode::ActiveWindow && !repeat) {
+    if (mode == capture::Mode::ActiveWindow) {  // also for "repeat", which is only offered in the menu
         HWND fg = GetForegroundWindow();
         if (fg && GetAncestor(fg, GA_ROOT) == g.hwnd) opt.activeWindow = hide ? WindowBelowViewer() : g.hwnd;
         else opt.activeWindow = fg;
+        if (!opt.activeWindow) {
+            ShowToast(L"캡처할 활성 창을 찾지 못했습니다.");
+            g.capturing = false;
+            return;
+        }
     }
 
     if (hide) ShowWindow(g.hwnd, SW_HIDE);
@@ -1480,6 +1524,7 @@ static void ToggleFullscreen();
 
 // Ctrl+N: close the current file and go back to the start screen.
 static void GoHome() {
+    if (!ResolveUnsaved(true)) return;
     CloseMedia();
     g.files.clear();
     g.fileIndex = -1;
@@ -1795,6 +1840,10 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             Invalidate();
             break;
         }
+        return 0;
+    case WM_CLOSE:
+        if (!ResolveUnsaved(true)) return 0;  // a delayed capture notices the closed window and aborts
+        DestroyWindow(hwnd);
         return 0;
     case WM_DESTROY:
         UnregisterCaptureHotkeys();

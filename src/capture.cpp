@@ -76,15 +76,20 @@ RECT VirtualScreen() {
 int Width(const RECT& r) { return r.right - r.left; }
 int Height(const RECT& r) { return r.bottom - r.top; }
 
+void DrawCursorImage(HDC dc, HCURSOR cursor, POINT screenPos, int originX, int originY) {
+    ICONINFO ii{};
+    if (!cursor || !GetIconInfo(cursor, &ii)) return;
+    DrawIconEx(dc, screenPos.x - static_cast<int>(ii.xHotspot) - originX,
+        screenPos.y - static_cast<int>(ii.yHotspot) - originY, cursor, 0, 0, 0, nullptr, DI_NORMAL);
+    if (ii.hbmMask) DeleteObject(ii.hbmMask);
+    if (ii.hbmColor) DeleteObject(ii.hbmColor);
+}
+
+// Draws the current system cursor (shape and position).
 void DrawCursor(HDC dc, int originX, int originY) {
     CURSORINFO ci{ sizeof(ci) };
     if (!GetCursorInfo(&ci) || !(ci.flags & CURSOR_SHOWING)) return;
-    ICONINFO ii{};
-    if (!GetIconInfo(ci.hCursor, &ii)) return;
-    DrawIconEx(dc, ci.ptScreenPos.x - static_cast<int>(ii.xHotspot) - originX,
-        ci.ptScreenPos.y - static_cast<int>(ii.yHotspot) - originY, ci.hCursor, 0, 0, 0, nullptr, DI_NORMAL);
-    if (ii.hbmMask) DeleteObject(ii.hbmMask);
-    if (ii.hbmColor) DeleteObject(ii.hbmColor);
+    DrawCursorImage(dc, ci.hCursor, ci.ptScreenPos, originX, originY);
 }
 
 // Copies the given screen rectangle into a DIB (opaque pixels).
@@ -111,6 +116,19 @@ bool CopyOut(const Dib& d, RECT r, Image& out) {
         memcpy(&out.pixels[static_cast<size_t>(y) * out.width], &d.bits[static_cast<size_t>(r.top + y) * d.w + r.left],
             static_cast<size_t>(out.width) * 4);
     return true;
+}
+
+// Draws a normal arrow cursor at the current mouse position into an interactive capture
+// (the live cursor is the overlay's crosshair, so its shape can't be used).
+void DrawArrowCursor(Image& img, POINT origin) {
+    Dib d;
+    if (!d.Create(img.width, img.height)) return;
+    memcpy(d.bits, img.pixels.data(), img.pixels.size() * 4);
+    POINT pos{};
+    GetCursorPos(&pos);
+    DrawCursorImage(d.dc, LoadCursorW(nullptr, IDC_ARROW), pos, origin.x, origin.y);
+    GdiFlush();
+    for (size_t i = 0; i < img.pixels.size(); ++i) img.pixels[i] = d.bits[i] | 0xFF000000u;
 }
 
 // Makes pixels outside the polygon fully transparent. `shape` and `origin` share a coordinate space.
@@ -147,6 +165,14 @@ std::vector<WinInfo> ListWindows() {
     EnumWindows([](HWND h, LPARAM lp) -> BOOL {
         auto* v = reinterpret_cast<std::vector<WinInfo>*>(lp);
         if (!IsWindowVisible(h) || IsIconic(h)) return TRUE;
+        // Skip click-through / fully transparent overlays (GPU, game, recording overlays...).
+        LONG ex = GetWindowLongW(h, GWL_EXSTYLE);
+        if (ex & WS_EX_TRANSPARENT) return TRUE;
+        if (ex & WS_EX_LAYERED) {
+            BYTE alpha = 255;
+            DWORD flags = 0;
+            if (GetLayeredWindowAttributes(h, nullptr, &alpha, &flags) && (flags & LWA_ALPHA) && alpha == 0) return TRUE;
+        }
         BOOL cloaked = FALSE;
         DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
         if (cloaked) return TRUE;
@@ -456,6 +482,7 @@ LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             }
             break;
         case Mode::Freehand:
+            if (wasDragging) o->path.push_back(o->cur);  // include the release point
             if (wasDragging && o->path.size() >= 3) {
                 RECT bb{ LONG_MAX, LONG_MAX, LONG_MIN, LONG_MIN };
                 for (auto& p : o->path) {
@@ -509,6 +536,10 @@ LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
     case WM_KEYUP:
         if (wParam == VK_CONTROL) InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
+    case WM_TIMER:
+        // Fallback when the overlay could not take keyboard focus: Esc still cancels.
+        if (GetForegroundWindow() != hwnd && (GetAsyncKeyState(VK_ESCAPE) & 0x8000)) o->Cancel();
+        return 0;
     case WM_CLOSE:
         o->Cancel();
         return 0;
@@ -535,7 +566,9 @@ bool RunOverlay(Mode mode, const Options& opt, Image& out, LastCapture& last) {
     o.opt = opt;
     o.vs = VirtualScreen();
     o.wins = ListWindows();
-    if (!Grab(o.screen, o.vs, opt.includeCursor)) return false;
+    // Frozen snapshot without the cursor; with "include cursor" an arrow is drawn into the result
+    // at the position where the selection ends.
+    if (!Grab(o.screen, o.vs, false)) return false;
     if (!o.dim.Create(o.screen.w, o.screen.h) || !o.back.Create(o.screen.w, o.screen.h)) return false;
     const size_t n = static_cast<size_t>(o.screen.w) * o.screen.h;
     for (size_t i = 0; i < n; ++i) o.dim.bits[i] = ((o.screen.bits[i] >> 1) & 0x007F7F7Fu) | 0xFF000000u;  // 50% darker
@@ -557,8 +590,18 @@ bool RunOverlay(Mode mode, const Options& opt, Image& out, LastCapture& last) {
     BOOL noAnim = TRUE;
     DwmSetWindowAttribute(o.hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &noAnim, sizeof(noAnim));
     ShowWindow(o.hwnd, SW_SHOW);
-    SetForegroundWindow(o.hwnd);
+    if (!SetForegroundWindow(o.hwnd)) {
+        // Foreground rights can lapse during the capture delay; borrow the foreground thread's input.
+        DWORD fgThread = GetWindowThreadProcessId(GetForegroundWindow(), nullptr);
+        DWORD me = GetCurrentThreadId();
+        if (fgThread && fgThread != me && AttachThreadInput(me, fgThread, TRUE)) {
+            BringWindowToTop(o.hwnd);
+            SetForegroundWindow(o.hwnd);
+            AttachThreadInput(me, fgThread, FALSE);
+        }
+    }
     SetFocus(o.hwnd);
+    SetTimer(o.hwnd, 1, 50, nullptr);
 
     MSG m{};
     bool quit = false;
@@ -574,6 +617,7 @@ bool RunOverlay(Mode mode, const Options& opt, Image& out, LastCapture& last) {
     if (!o.ok) return false;
 
     if (!CopyOut(o.screen, o.result, out)) return false;
+    if (opt.includeCursor) DrawArrowCursor(out, o.ToScreen({ o.result.left, o.result.top }));
     last.valid = true;
     last.mode = mode;
     last.rect = o.result;
