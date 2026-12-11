@@ -284,7 +284,15 @@ struct Overlay {
     void Cancel() { done = true; ok = false; }
 };
 
-const wchar_t* HintText(Mode m) {
+const wchar_t* HintText(Mode m, bool recording) {
+    if (recording) {
+        switch (m) {
+        case Mode::Region: return L"녹화 영역  ·  드래그: 영역 선택   ·   클릭: 창 영역 (Ctrl: 창 감지 끄기)   ·   Esc / 우클릭: 취소";
+        case Mode::FixedRegion: return L"녹화 영역  ·  클릭: 고정 영역 선택   ·   Enter: 확인   ·   Esc / 우클릭: 취소";
+        case Mode::WindowSelect: return L"녹화 영역  ·  클릭: 창 영역 선택   ·   Enter: 확인   ·   Esc / 우클릭: 취소";
+        default: break;
+        }
+    }
     switch (m) {
     case Mode::Region: return L"드래그: 영역 선택   ·   클릭: 창 캡처 (Ctrl: 창 감지 끄기)   ·   방향키: 1px 이동   ·   Esc / 우클릭: 취소";
     case Mode::FixedRegion: return L"클릭: 고정 영역 캡처   ·   방향키: 1px 이동   ·   Enter: 확인   ·   Esc / 우클릭: 취소";
@@ -407,7 +415,7 @@ void Render(Overlay& o) {
     MONITORINFO mi{ sizeof(mi) };
     if (GetMonitorInfoW(MonitorFromPoint(o.ToScreen(o.cur), MONITOR_DEFAULTTONEAREST), &mi)) {
         RECT m = o.ToOverlay(mi.rcMonitor);
-        DrawLabel(o, dc, (m.left + m.right) / 2, m.top + static_cast<int>(16 * o.dpi), HintText(o.mode), true);
+        DrawLabel(o, dc, (m.left + m.right) / 2, m.top + static_cast<int>(16 * o.dpi), HintText(o.mode, o.opt.forRecording), true);
     }
 
     DrawMagnifier(o, dc);
@@ -558,7 +566,8 @@ LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
-bool RunOverlay(Mode mode, const Options& opt, Image& out, LastCapture& last) {
+// `out` may be null: only select the area (result in last.rect).
+bool RunOverlay(Mode mode, const Options& opt, Image* out, LastCapture& last) {
     static bool registered = false;
     HINSTANCE inst = GetModuleHandleW(nullptr);
     if (!registered) {
@@ -625,15 +634,17 @@ bool RunOverlay(Mode mode, const Options& opt, Image& out, LastCapture& last) {
     if (quit) PostQuitMessage(static_cast<int>(m.wParam));
     if (!o.ok) return false;
 
-    if (!CopyOut(o.screen, o.result, out)) return false;
-    if (opt.includeCursor) DrawArrowCursor(out, o.ToScreen({ o.result.left, o.result.top }));
+    if (out) {
+        if (!CopyOut(o.screen, o.result, *out)) return false;
+        if (opt.includeCursor) DrawArrowCursor(*out, o.ToScreen({ o.result.left, o.result.top }));
+    }
     last.valid = true;
     last.mode = mode;
     last.rect = o.result;
     OffsetRect(&last.rect, o.vs.left, o.vs.top);
     last.shape.clear();
-    if (!o.resultShape.empty()) {
-        ApplyShapeMask(out, o.resultShape, { o.result.left, o.result.top });
+    if (!o.resultShape.empty() && out) {
+        ApplyShapeMask(*out, o.resultShape, { o.result.left, o.result.top });
         for (auto p : o.resultShape) last.shape.push_back(o.ToScreen(p));
     }
     return true;
@@ -669,7 +680,33 @@ bool Run(Mode mode, const Options& opt, Image& out, LastCapture& last) {
         return true;
     }
     default:
-        return RunOverlay(mode, opt, out, last);
+        return RunOverlay(mode, opt, &out, last);
+    }
+}
+
+bool SelectArea(Mode mode, const Options& opt, RECT& screenRect) {
+    switch (mode) {
+    case Mode::FullScreen: {
+        POINT pt{};
+        GetCursorPos(&pt);
+        MONITORINFO mi{ sizeof(mi) };
+        if (!GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY), &mi)) return false;
+        screenRect = mi.rcMonitor;
+        return true;
+    }
+    case Mode::ActiveWindow: {
+        HWND fg = (opt.activeWindow && IsWindow(opt.activeWindow)) ? opt.activeWindow : GetForegroundWindow();
+        if (!fg) return false;
+        RECT r = WindowBounds(GetAncestor(fg, GA_ROOT)), vs = VirtualScreen();
+        if (!IntersectRect(&screenRect, &r, &vs)) return false;
+        return true;
+    }
+    default: {
+        LastCapture tmp;
+        if (!RunOverlay(mode, opt, nullptr, tmp)) return false;
+        screenRect = tmp.rect;
+        return true;
+    }
     }
 }
 
