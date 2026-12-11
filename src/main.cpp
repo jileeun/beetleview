@@ -209,7 +209,6 @@ struct App {
     int modal = 0;                   // >0 while a dialog / menu / message box is open
     std::wstring pendingOpen;        // file forwarded by a second instance
     capture::LastCapture lastCap;
-    bool recHidden = false;          // main window was hidden for the current recording
     std::wstring toast;
 };
 
@@ -1565,7 +1564,6 @@ static void DoCapture(capture::Mode mode, bool repeat) {
 static void RestoreAfterRecording() {
     if (!IsWindowVisible(g.hwnd) || IsIconic(g.hwnd)) ShowWindow(g.hwnd, IsIconic(g.hwnd) ? SW_RESTORE : SW_SHOW);
     SetForegroundWindow(g.hwnd);
-    g.recHidden = false;
 }
 
 // Picks the area (FullScreen = monitor under the cursor), then starts the countdown and recording.
@@ -1605,7 +1603,6 @@ static void StartRecording(capture::Mode mode) {
 
     std::wstring path = NewTimestampPath(g.set.recordFolder, g.set.recGif ? L".gif" : L".mp4");
     if (!recorder::Begin(area, ro, path, g.hwnd, WM_APP_REC_DONE)) return fail(L"녹화를 시작하지 못했습니다.");
-    g.recHidden = hide;
 }
 
 // The recorder posted WM_APP_REC_DONE: collect the result and show the recording.
@@ -2101,13 +2098,12 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         }
         return 0;
     case WM_CLOSE:
-        if (recorder::Active()) {  // finish the recording first; the file is kept
+        if (!ResolveUnsaved()) return 0;  // a delayed capture notices the closed window and aborts
+        if (recorder::Active()) {  // finish the recording; the file is kept
             recorder::Stop();
             recorder::Result r;
             recorder::Finish(r);
-            g.recHidden = false;
         }
-        if (!ResolveUnsaved()) return 0;  // a delayed capture notices the closed window and aborts
         DestroyWindow(hwnd);
         return 0;
     case WM_DESTROY:

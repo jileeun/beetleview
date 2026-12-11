@@ -113,8 +113,10 @@ struct Grabber {
         if ((cursor || clicks) && GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING)) {
             const int x = ci.ptScreenPos.x - area.left, y = ci.ptScreenPos.y - area.top;
             if (clicks) {
-                bool left = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
-                bool right = (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
+                // Physical buttons; with swapped buttons the logical primary is the right one.
+                const bool swapped = GetSystemMetrics(SM_SWAPBUTTON) != 0;
+                bool left = (GetAsyncKeyState(swapped ? VK_RBUTTON : VK_LBUTTON) & 0x8000) != 0;
+                bool right = (GetAsyncKeyState(swapped ? VK_LBUTTON : VK_RBUTTON) & 0x8000) != 0;
                 if (left || right) {
                     HGDIOBJ op = SelectObject(mem, left ? penLeft : penRight);
                     HGDIOBJ ob = SelectObject(mem, GetStockObject(NULL_BRUSH));
@@ -313,6 +315,7 @@ struct Session {
     HFONT font = nullptr, bigFont = nullptr;
     int countLeft = 0;
     int hover = -1;  // button index under the mouse
+    bool hotkeys = false;  // F9 / Shift+F9 registered
     State state = State::Countdown;
 
     std::thread worker;
@@ -344,6 +347,7 @@ void Worker(Session* ss) {
     Mp4Writer mw;
     GifWriter gw;
     LONGLONG endT = 0;
+    bool usedHardware = false;
 
     hr = grab.Create(Width(area), Height(area), ss->dpi) ? S_OK : E_OUTOFMEMORY;
     if (SUCCEEDED(hr)) {
@@ -353,6 +357,8 @@ void Worker(Session* ss) {
             if (FAILED(hr)) {  // some hardware encoders reject the size: retry with the software encoder
                 mw.w.Reset();
                 hr = mw.Open(ss->path, w, h, fps, false);
+            } else {
+                usedHardware = true;
             }
         } else {
             hr = gw.Open(ss->path, Width(area), Height(area));
@@ -389,6 +395,15 @@ void Worker(Session* ss) {
             const LONGLONG t = (now - start - pausedTotal) * 10000000LL / freq;
             grab.Grab(area, ss->opt.cursor, ss->opt.clicks);
             hr = mp4 ? mw.Write(grab.bits, grab.w, t) : gw.Add(grab.bits, t);
+            if (FAILED(hr) && mp4 && usedHardware && lastT < 0) {
+                // A hardware encoder may accept the media type but fail on the first frame:
+                // start over with the software encoder.
+                usedHardware = false;
+                mw = Mp4Writer{};
+                DeleteFileW(ss->path.c_str());
+                hr = mw.Open(ss->path, static_cast<UINT>(Width(area)) & ~1u, static_cast<UINT>(Height(area)) & ~1u, fps, false);
+                if (SUCCEEDED(hr)) hr = mw.Write(grab.bits, grab.w, t);
+            }
             if (FAILED(hr)) break;
             lastT = t;
             ss->recordedMs = t / 10000;
@@ -500,7 +515,12 @@ void PaintBar(HWND hwnd) {
         HBRUSH bb = CreateSolidBrush(c);
         FillRect(dc, &b[i], bb);
         DeleteObject(bb);
-        const wchar_t* label = s->state == State::Countdown ? L"취소  F9" : i == 1 ? L"중지  F9" : paused ? L"계속  ⇧F9" : L"일시정지  ⇧F9";
+        // Key hints only when F9 / Shift+F9 could be registered (another app may own them).
+        const bool k = s->hotkeys;
+        const wchar_t* label = s->state == State::Countdown ? (k ? L"취소  F9" : L"취소")
+                             : i == 1 ? (k ? L"중지  F9" : L"중지")
+                             : paused ? (k ? L"계속  ⇧F9" : L"계속")
+                                      : (k ? L"일시정지  ⇧F9" : L"일시정지");
         DrawTextW(dc, label, -1, &b[i], DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
 
@@ -519,6 +539,7 @@ void RefreshUi() {
 }
 
 void StartRecordingNow() {
+    if (s->state != State::Countdown) return;  // cancelled meanwhile
     if (s->count) {
         DestroyWindow(s->count);
         s->count = nullptr;
@@ -721,8 +742,8 @@ bool Begin(const RECT& area, const Options& opt, const std::wstring& path, HWND 
     }
 
     // F9 = stop, Shift+F9 = pause (PicPick uses F9 for start/stop). Only held while recording.
-    RegisterHotKey(s->bar, HK_STOP, MOD_NOREPEAT, VK_F9);
-    RegisterHotKey(s->bar, HK_PAUSE, MOD_SHIFT | MOD_NOREPEAT, VK_F9);
+    s->hotkeys = RegisterHotKey(s->bar, HK_STOP, MOD_NOREPEAT, VK_F9) != FALSE;
+    s->hotkeys = RegisterHotKey(s->bar, HK_PAUSE, MOD_SHIFT | MOD_NOREPEAT, VK_F9) != FALSE && s->hotkeys;
 
     s->worker = std::thread(Worker, s);
 
@@ -763,6 +784,7 @@ void TogglePause() {
 void Stop() {
     if (!s || s->state == State::Stopping) return;
     s->state = State::Stopping;
+    KillTimer(s->bar, TIMER_COUNT);  // a pending countdown tick must not start the recording
     if (s->count) {
         DestroyWindow(s->count);
         s->count = nullptr;
