@@ -7,6 +7,10 @@ out/
 *.exe
 *.res
 
+# WiX / dotnet intermediate files
+installer/obj/
+installer/bin/
+
 # Visual Studio / CMake
 .vs/
 *.user

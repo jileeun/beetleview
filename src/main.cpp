@@ -2355,16 +2355,6 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         }
         return TRUE;
     }
-    case WM_QUERYENDSESSION:
-        return TRUE;
-    case WM_ENDSESSION:
-        // Log-off / shutdown: finalize a running recording so the file stays playable.
-        if (wParam && recorder::Active()) {
-            recorder::Stop();
-            recorder::Result r;
-            recorder::Finish(r);
-        }
-        return 0;
     case WM_APP_REC_DONE:
         if (g.modal > 0 || g.capturing) {  // a menu / dialog / capture overlay is open: handle it afterwards
             SetTimer(hwnd, TIMER_REC_DONE, 200, nullptr);
@@ -2417,6 +2407,22 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             recorder::Finish(r);
         }
         DestroyWindow(hwnd);
+        return 0;
+    case WM_QUERYENDSESSION:
+        return TRUE;
+    case WM_ENDSESSION:
+        // Log-off / shutdown, or an installer's Restart Manager closing us for an upgrade/uninstall
+        // (ENDSESSION_CLOSEAPP): finish a recording and leave without prompts.
+        if (wParam) {
+            if (recorder::Active()) {
+                recorder::Stop();
+                recorder::Result r;
+                recorder::Finish(r);
+            }
+            TrayRemove();
+            UnregisterCaptureHotkeys();
+            if (lParam & ENDSESSION_CLOSEAPP) DestroyWindow(hwnd);
+        }
         return 0;
     case WM_APP_TRAY:
         // NOTIFYICON_VERSION_4: LOWORD(lParam) = event, wParam = anchor point (screen coords).
@@ -2533,6 +2539,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     const bool startInTray = argv && argc > 1 && _wcsicmp(argv[1], kTrayArg) == 0;
+
+    // After an upgrade closes us, Restart Manager starts the new version again (quietly, in the tray).
+    RegisterApplicationRestart(kTrayArg, RESTART_NO_CRASH | RESTART_NO_HANG | RESTART_NO_REBOOT);
 
     TrayAdd();
     if (!startInTray || !g.trayAdded) {
