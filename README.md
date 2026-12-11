@@ -1,6 +1,6 @@
 # BeetleView (비틀뷰)
 
-**현재 버전: 0.2.0** · 변경 내역은 [CHANGELOG.md](CHANGELOG.md)
+**현재 버전: 0.2.1** · 변경 내역은 [CHANGELOG.md](CHANGELOG.md)
 
 Windows용 가벼운 미디어 뷰어 + 화면 캡처 도구입니다. C++로 작성했고, 외부 라이브러리 없이 Windows 기본 API(Win32, Direct2D, WIC, Media Foundation)만 사용합니다.
 

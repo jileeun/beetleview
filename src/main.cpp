@@ -192,11 +192,20 @@ struct App {
     Settings set;
     bool capturing = false;
     bool unsaved = false;            // showing a capture that has not been saved to a file
+    int modal = 0;                   // >0 while a dialog / menu / message box is open
     capture::LastCapture lastCap;
     std::wstring toast;
 };
 
 static App g;
+
+// Marks a modal UI (dialog, message box, popup menu) as open; capture hotkeys are ignored meanwhile.
+struct ModalScope {
+    ModalScope() { ++g.modal; }
+    ~ModalScope() { --g.modal; }
+    ModalScope(const ModalScope&) = delete;
+    ModalScope& operator=(const ModalScope&) = delete;
+};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -748,6 +757,7 @@ static void ShowOpenDialog() {
     };
     dlg->SetFileTypes(ARRAYSIZE(filters), filters);
     dlg->SetTitle(L"BeetleView - 파일 열기");
+    ModalScope modal;
     if (FAILED(dlg->Show(g.hwnd))) return;
     ComPtr<IShellItem> item;
     if (FAILED(dlg->GetResult(&item))) return;
@@ -992,7 +1002,7 @@ static std::wstring DefaultCaptureFolder() {
 
 static void LoadSettings() {
     Settings& s = g.set;
-    s.delaySec = static_cast<int>(RegReadDword(L"CaptureDelay", 0));
+    s.delaySec = std::clamp(static_cast<int>(RegReadDword(L"CaptureDelay", 0)), 0, 60);
     s.hideWindow = RegReadDword(L"HideBeforeCapture", 1) != 0;
     s.autoSave = RegReadDword(L"AutoSave", 1) != 0;
     s.copyClipboard = RegReadDword(L"CopyToClipboard", 1) != 0;
@@ -1108,6 +1118,10 @@ static HRESULT CopyImageToClipboard(IWICBitmapSource* src) {
     HGLOBAL dib = GlobalAlloc(GMEM_MOVEABLE, sizeof(BITMAPINFOHEADER) + px.size());
     if (!dib) return E_OUTOFMEMORY;
     auto* hdr = static_cast<BITMAPINFOHEADER*>(GlobalLock(dib));
+    if (!hdr) {
+        GlobalFree(dib);
+        return E_OUTOFMEMORY;
+    }
     *hdr = {};
     hdr->biSize = sizeof(BITMAPINFOHEADER);
     hdr->biWidth = static_cast<LONG>(w);
@@ -1214,7 +1228,10 @@ static void SaveAsDialog() {
     ComPtr<IShellItem> folderItem;
     if (SUCCEEDED(SHCreateItemFromParsingName(folder.c_str(), nullptr, IID_PPV_ARGS(&folderItem))))
         dlg->SetFolder(folderItem.Get());
-    if (FAILED(dlg->Show(g.hwnd))) return;
+    {
+        ModalScope modal;
+        if (FAILED(dlg->Show(g.hwnd))) return;
+    }
     ComPtr<IShellItem> item;
     PWSTR p = nullptr;
     if (FAILED(dlg->GetResult(&item)) || FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &p))) return;
@@ -1239,7 +1256,10 @@ static void ChangeSaveFolder() {
     SHCreateDirectoryExW(nullptr, g.set.saveFolder.c_str(), nullptr);
     if (SUCCEEDED(SHCreateItemFromParsingName(g.set.saveFolder.c_str(), nullptr, IID_PPV_ARGS(&cur))))
         dlg->SetFolder(cur.Get());
-    if (FAILED(dlg->Show(g.hwnd))) return;
+    {
+        ModalScope modal;
+        if (FAILED(dlg->Show(g.hwnd))) return;
+    }
     ComPtr<IShellItem> item;
     PWSTR p = nullptr;
     if (FAILED(dlg->GetResult(&item)) || FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &p))) return;
@@ -1285,8 +1305,8 @@ static void UnregisterCaptureHotkeys() {
     for (const auto& h : kHotkeys) UnregisterHotKey(g.hwnd, h.id);
 }
 
-// Waits while keeping the UI responsive.
-static void PumpFor(DWORD ms) {
+// Waits while keeping the UI responsive. Returns false if the app is quitting meanwhile.
+static bool PumpFor(DWORD ms) {
     const ULONGLONG end = GetTickCount64() + ms;
     for (;;) {
         ULONGLONG now = GetTickCount64();
@@ -1296,12 +1316,29 @@ static void PumpFor(DWORD ms) {
         while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
             if (m.message == WM_QUIT) {
                 PostQuitMessage(static_cast<int>(m.wParam));
-                return;
+                return false;
             }
             TranslateMessage(&m);
             DispatchMessageW(&m);
         }
     }
+    return IsWindow(g.hwnd) != FALSE;
+}
+
+static bool IsCandidateWindow(HWND h) {
+    if (!IsWindowVisible(h) || IsIconic(h)) return false;
+    if (GetWindowLongW(h, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) return false;
+    BOOL cloaked = FALSE;
+    DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
+    return !cloaked;
+}
+
+// Window that "active window" capture should use when BeetleView itself is in front (menu use):
+// the next normal window below it in z-order, i.e. the one the user was working in before.
+static HWND WindowBelowViewer() {
+    for (HWND h = GetWindow(g.hwnd, GW_HWNDNEXT); h; h = GetWindow(h, GW_HWNDNEXT))
+        if (IsCandidateWindow(h)) return h;
+    return nullptr;
 }
 
 // Shows a capture that only exists in memory.
@@ -1310,6 +1347,7 @@ static void ShowUnsavedImage(const ComPtr<IWICBitmap>& bmp) {
     g.kind = MediaKind::Image;
     g.image = bmp;
     bmp->GetSize(&g.imgW, &g.imgH);
+    g.files.clear();  // nothing to navigate to, so arrow keys can't silently discard the capture
     g.fileIndex = -1;
     g.unsaved = true;
     FitView();
@@ -1351,14 +1389,24 @@ static void DoCapture(capture::Mode mode, bool repeat) {
     g.capturing = true;
     const bool wasShown = IsWindowVisible(g.hwnd) && !IsIconic(g.hwnd);
     const bool hide = g.set.hideWindow && wasShown;
-    if (hide) ShowWindow(g.hwnd, SW_HIDE);
-    // Short pause so menus / our window are gone from the screen, plus the optional delay.
-    PumpFor(150 + static_cast<DWORD>(g.set.delaySec) * 1000);
 
     capture::Options opt;
     opt.includeCursor = g.set.includeCursor;
     opt.fixedW = g.set.fixedW;
     opt.fixedH = g.set.fixedH;
+    // Decide the "active window" before hiding: hiding hands activation to an arbitrary window.
+    if (mode == capture::Mode::ActiveWindow && !repeat) {
+        HWND fg = GetForegroundWindow();
+        if (fg && GetAncestor(fg, GA_ROOT) == g.hwnd) opt.activeWindow = hide ? WindowBelowViewer() : g.hwnd;
+        else opt.activeWindow = fg;
+    }
+
+    if (hide) ShowWindow(g.hwnd, SW_HIDE);
+    // Short pause so menus / our window are gone from the screen, plus the optional delay.
+    if (!PumpFor(150 + static_cast<DWORD>(g.set.delaySec) * 1000)) {
+        g.capturing = false;  // window closed / app quitting while waiting
+        return;
+    }
     capture::Image img;
     bool ok = repeat ? capture::Repeat(g.lastCap, opt, img) : capture::Run(mode, opt, img, g.lastCap);
 
@@ -1421,7 +1469,10 @@ static void ShowContextMenu(POINT pt) {
     AppendMenuW(menu, MF_STRING, ID_HELP, L"도움말\tF1");
     AppendMenuW(menu, MF_STRING, ID_ABOUT, L"BeetleView 정보");
 
-    TrackPopupMenu(menu, TPM_RIGHTBUTTON, pt.x, pt.y, 0, g.hwnd, nullptr);
+    {
+        ModalScope modal;
+        TrackPopupMenu(menu, TPM_RIGHTBUTTON, pt.x, pt.y, 0, g.hwnd, nullptr);
+    }
     DestroyMenu(menu);  // also destroys the submenus
 }
 
@@ -1440,6 +1491,7 @@ static void GoHome() {
 static void ShowAbout() {
     std::wstring text = L"BeetleView (비틀뷰)\n버전 " BEETLEVIEW_VERSION_WSTRING
         L"\n\n이미지 · GIF · 동영상 뷰어 + 화면 캡처\nhttps://github.com/jileeun/beetleview";
+    ModalScope modal;
     MessageBoxW(g.hwnd, text.c_str(), L"BeetleView 정보", MB_OK | MB_ICONINFORMATION);
 }
 
@@ -1702,6 +1754,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         }
         return 0;
     case WM_HOTKEY:
+        if (g.modal > 0) return 0;  // don't hide the owner of an open dialog/menu or swap its image
         for (const auto& h : kHotkeys)
             if (h.id == static_cast<int>(wParam)) DoCapture(h.mode, false);
         return 0;

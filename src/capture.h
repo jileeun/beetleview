@@ -21,6 +21,7 @@ struct Options {
     bool includeCursor = false;
     int fixedW = 640;
     int fixedH = 480;
+    HWND activeWindow = nullptr;  // ActiveWindow mode: window to capture (null = current foreground)
 };
 
 // 32-bit premultiplied BGRA, top-down rows.

@@ -140,15 +140,13 @@ struct WinInfo {
     RECT rect;  // screen coordinates
 };
 
-// Visible top-level windows in z-order (topmost first), excluding this process.
+// Visible top-level windows in z-order (topmost first). Called before the overlay exists, so a
+// visible BeetleView window (when "hide before capture" is off) is included and can be picked.
 std::vector<WinInfo> ListWindows() {
     std::vector<WinInfo> list;
     EnumWindows([](HWND h, LPARAM lp) -> BOOL {
         auto* v = reinterpret_cast<std::vector<WinInfo>*>(lp);
         if (!IsWindowVisible(h) || IsIconic(h)) return TRUE;
-        DWORD pid = 0;
-        GetWindowThreadProcessId(h, &pid);
-        if (pid == GetCurrentProcessId()) return TRUE;
         BOOL cloaked = FALSE;
         DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
         if (cloaked) return TRUE;
@@ -305,8 +303,18 @@ void DrawMagnifier(Overlay& o, HDC dc) {
     if (x + mag > o.screen.w) x = o.cur.x - gap - mag;
     if (y + mag + infoH > o.screen.h) y = o.cur.y - gap - mag - infoH;
 
-    SetStretchBltMode(dc, COLORONCOLOR);
-    StretchBlt(dc, x, y, mag, mag, o.screen.dc, o.cur.x - cells / 2, o.cur.y - cells / 2, cells, cells, SRCCOPY);
+    // Background for cells outside the screen, then only the part of the source inside the DIB.
+    RECT magRect{ x, y, x + mag, y + mag };
+    HBRUSH outside = CreateSolidBrush(RGB(32, 32, 32));
+    FillRect(dc, &magRect, outside);
+    DeleteObject(outside);
+    RECT src{ o.cur.x - cells / 2, o.cur.y - cells / 2, o.cur.x - cells / 2 + cells, o.cur.y - cells / 2 + cells };
+    RECT bounds = o.Bounds(), vis{};
+    if (IntersectRect(&vis, &src, &bounds)) {
+        SetStretchBltMode(dc, COLORONCOLOR);
+        StretchBlt(dc, x + (vis.left - src.left) * zoom, y + (vis.top - src.top) * zoom, Width(vis) * zoom,
+            Height(vis) * zoom, o.screen.dc, vis.left, vis.top, Width(vis), Height(vis), SRCCOPY);
+    }
 
     // Grid lines
     HPEN grid = CreatePen(PS_SOLID, 1, RGB(70, 70, 70));
@@ -578,11 +586,13 @@ bool RunOverlay(Mode mode, const Options& opt, Image& out, LastCapture& last) {
     return true;
 }
 
-bool GrabRect(RECT r, bool cursor, Image& out) {
+// Grabs `r` clipped to the virtual screen; `clipped` receives the area actually captured.
+bool GrabRect(RECT r, bool cursor, Image& out, RECT* clipped = nullptr) {
     RECT vs = VirtualScreen();
     if (!IntersectRect(&r, &r, &vs)) return false;
     Dib d;
     if (!Grab(d, r, cursor)) return false;
+    if (clipped) *clipped = r;
     return CopyOut(d, { 0, 0, d.w, d.h }, out);
 }
 
@@ -597,7 +607,7 @@ bool Run(Mode mode, const Options& opt, Image& out, LastCapture& last) {
         return true;
     }
     case Mode::ActiveWindow: {
-        HWND fg = GetForegroundWindow();
+        HWND fg = (opt.activeWindow && IsWindow(opt.activeWindow)) ? opt.activeWindow : GetForegroundWindow();
         if (!fg) return false;
         fg = GetAncestor(fg, GA_ROOT);
         RECT r = WindowBounds(fg);
@@ -616,8 +626,10 @@ bool Repeat(const LastCapture& last, const Options& opt, Image& out) {
         LastCapture tmp;
         return Run(last.mode, opt, out, tmp);
     }
-    if (!GrabRect(last.rect, opt.includeCursor, out)) return false;
-    if (!last.shape.empty()) ApplyShapeMask(out, last.shape, { last.rect.left, last.rect.top });
+    RECT got{};
+    if (!GrabRect(last.rect, opt.includeCursor, out, &got)) return false;
+    // The rect may have been clipped (monitor layout changed): mask relative to what was grabbed.
+    if (!last.shape.empty()) ApplyShapeMask(out, last.shape, { got.left, got.top });
     return true;
 }
 
