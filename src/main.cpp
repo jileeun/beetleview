@@ -62,6 +62,7 @@ static const wchar_t* kVideoClass = L"BeetleViewVideo";
 constexpr UINT WM_APP_MEDIA = WM_APP + 1;        // wParam = MF event, lParam = generation
 constexpr UINT WM_APP_VIDEO_CLICK = WM_APP + 2;
 constexpr UINT WM_APP_VIDEO_DBLCLK = WM_APP + 3;
+constexpr UINT WM_APP_OPEN_PENDING = WM_APP + 4;  // open g.pendingOpen (forwarded by another instance)
 constexpr UINT_PTR TIMER_GIF = 1;
 constexpr UINT_PTR TIMER_VIDEO_UI = 2;
 constexpr UINT_PTR TIMER_TOAST = 3;
@@ -193,6 +194,7 @@ struct App {
     bool capturing = false;
     bool unsaved = false;            // showing a capture that has not been saved to a file
     int modal = 0;                   // >0 while a dialog / menu / message box is open
+    std::wstring pendingOpen;        // file forwarded by a second instance
     capture::LastCapture lastCap;
     std::wstring toast;
 };
@@ -726,10 +728,10 @@ static void BuildFileList(const std::wstring& input) {
     }
 }
 
-static bool ResolveUnsaved(bool allowCancel);
+static bool ResolveUnsaved();
 
 static void OpenPath(const std::wstring& path) {
-    if (!ResolveUnsaved(true)) return;
+    if (!ResolveUnsaved()) return;
     BuildFileList(path);
     LoadCurrent();
 }
@@ -1067,7 +1069,32 @@ static GUID ContainerForPath(const std::wstring& path) {
     return GUID_ContainerFormatPng;
 }
 
+// Formats without alpha: composite onto white so transparent areas (freehand captures) aren't black.
+static HRESULT FlattenOntoWhite(IWICBitmapSource* src, ComPtr<IWICBitmap>& out) {
+    UINT w = 0, h = 0;
+    HR(src->GetSize(&w, &h));
+    ComPtr<IWICFormatConverter> conv;
+    HR(g.wic->CreateFormatConverter(&conv));
+    HR(conv->Initialize(src, GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom));
+    std::vector<uint32_t> px(static_cast<size_t>(w) * h);
+    HR(conv->CopyPixels(nullptr, w * 4, static_cast<UINT>(px.size() * 4), reinterpret_cast<BYTE*>(px.data())));
+    for (auto& p : px) {
+        uint32_t inv = 255 - (p >> 24);  // premultiplied: c' = c + (1 - a) * 255
+        uint32_t r = std::min(255u, ((p >> 16) & 0xFF) + inv);
+        uint32_t gch = std::min(255u, ((p >> 8) & 0xFF) + inv);
+        uint32_t b = std::min(255u, (p & 0xFF) + inv);
+        p = 0xFF000000u | (r << 16) | (gch << 8) | b;
+    }
+    return g.wic->CreateBitmapFromMemory(w, h, GUID_WICPixelFormat32bppPBGRA, w * 4, static_cast<UINT>(px.size() * 4),
+        reinterpret_cast<BYTE*>(px.data()), &out);
+}
+
 static HRESULT EncodeImage(IWICBitmapSource* src, IStream* stream, const GUID& container) {
+    ComPtr<IWICBitmap> flat;
+    if (container != GUID_ContainerFormatPng) {
+        HR(FlattenOntoWhite(src, flat));
+        src = flat.Get();
+    }
     ComPtr<IWICBitmapEncoder> enc;
     HR(g.wic->CreateEncoder(container, nullptr, &enc));
     HR(enc->Initialize(stream, WICBitmapEncoderNoCache));
@@ -1210,14 +1237,10 @@ static std::wstring NewCapturePath() {
     return p;
 }
 
-static void SaveAsDialog() {
-    ComPtr<IWICBitmapSource> src;
-    if (!CurrentImageSource(src)) {
-        ShowToast(L"저장할 이미지가 없습니다.");
-        return;
-    }
+// Shows a Save As dialog for `src` and writes the file. Returns true and the path when saved.
+static bool SaveWithDialog(IWICBitmapSource* src, std::wstring& savedPath) {
     ComPtr<IFileSaveDialog> dlg;
-    if (FAILED(CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg)))) return;
+    if (FAILED(CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg)))) return false;
     COMDLG_FILTERSPEC filters[] = { { L"PNG", L"*.png" }, { L"JPEG", L"*.jpg;*.jpeg" }, { L"BMP", L"*.bmp" } };
     dlg->SetFileTypes(ARRAYSIZE(filters), filters);
     dlg->SetDefaultExtension(L"png");
@@ -1238,25 +1261,45 @@ static void SaveAsDialog() {
         dlg->SetFolder(folderItem.Get());
     {
         ModalScope modal;
-        if (FAILED(dlg->Show(g.hwnd))) return;
+        if (FAILED(dlg->Show(g.hwnd))) return false;
     }
     ComPtr<IShellItem> item;
     PWSTR p = nullptr;
-    if (FAILED(dlg->GetResult(&item)) || FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &p))) return;
+    if (FAILED(dlg->GetResult(&item)) || FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &p))) return false;
     std::wstring path = p;
     CoTaskMemFree(p);
     // Only PNG / JPEG / BMP are written: make the extension match the content.
     std::wstring ext = ToLower(fs::path(path).extension().wstring());
     if (ext != L".png" && ext != L".jpg" && ext != L".jpeg" && ext != L".bmp") path += L".png";
-    if (SUCCEEDED(SaveImageFile(src.Get(), path))) {
-        if (g.unsaved) {
-            g.unsaved = false;  // it is on disk now; show it as a normal file
-            OpenPath(path);
-        }
-        ShowToast(L"저장했습니다: " + path);
-    } else {
-        ShowToast(L"저장하지 못했습니다: " + path);
+    // The displayed bitmap is EXIF-rotated, possibly downscaled and has no metadata.
+    if (!g.unsaved && g.fileIndex >= 0 && _wcsicmp(path.c_str(), g.files[g.fileIndex].c_str()) == 0) {
+        ModalScope modal;
+        if (MessageBoxW(g.hwnd,
+                L"열려 있는 원본 파일을 덮어씁니다.\nEXIF 등 메타데이터가 사라지고, 아주 큰 이미지는 축소된 크기로 저장됩니다.\n계속할까요?",
+                kAppName, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
+            return false;
     }
+    if (FAILED(SaveImageFile(src, path))) {
+        ShowToast(L"저장하지 못했습니다: " + path);
+        return false;
+    }
+    savedPath = path;
+    return true;
+}
+
+static void SaveAsDialog() {
+    ComPtr<IWICBitmapSource> src;
+    if (!CurrentImageSource(src)) {
+        ShowToast(L"저장할 이미지가 없습니다.");
+        return;
+    }
+    std::wstring path;
+    if (!SaveWithDialog(src.Get(), path)) return;
+    if (g.unsaved) {
+        g.unsaved = false;  // it is on disk now; show it as a normal file
+        OpenPath(path);
+    }
+    ShowToast(L"저장했습니다: " + path);
 }
 
 static void ChangeSaveFolder() {
@@ -1370,23 +1413,28 @@ static void ShowUnsavedImage(const ComPtr<IWICBitmap>& bmp) {
 }
 
 // If an unsaved capture is on screen, asks whether to save it before it is replaced.
-// Returns false if the user cancelled (only offered when allowCancel).
-static bool ResolveUnsaved(bool allowCancel) {
+// Yes: save to the capture folder (or, if that fails, wherever the user picks). No: discard.
+// Returns false when the user cancelled, in which case the capture must be kept.
+static bool ResolveUnsaved() {
     if (!g.unsaved || !g.image) return true;
     int r;
     {
         ModalScope modal;
         r = MessageBoxW(g.hwnd,
             (L"저장하지 않은 캡처가 있습니다.\n캡처 폴더에 저장할까요?\n\n" + g.set.saveFolder).c_str(),
-            kAppName, (allowCancel ? MB_YESNOCANCEL : MB_YESNO) | MB_ICONQUESTION);
+            kAppName, MB_YESNOCANCEL | MB_ICONQUESTION);
     }
     if (r == IDCANCEL) return false;
     if (r == IDYES) {
         std::wstring path = NewCapturePath();
         if (FAILED(SaveImageFile(g.image.Get(), path))) {
-            ModalScope modal;
-            MessageBoxW(g.hwnd, (L"저장하지 못했습니다:\n" + path).c_str(), kAppName, MB_OK | MB_ICONERROR);
-            if (allowCancel) return false;
+            {
+                ModalScope modal;
+                MessageBoxW(g.hwnd, (L"캡처 폴더에 저장하지 못했습니다:\n" + path + L"\n\n다른 위치를 선택하세요.").c_str(),
+                    kAppName, MB_OK | MB_ICONERROR);
+            }
+            std::wstring other;
+            if (!SaveWithDialog(g.image.Get(), other)) return false;  // still not saved: keep it
         }
     }
     g.unsaved = false;
@@ -1394,7 +1442,10 @@ static bool ResolveUnsaved(bool allowCancel) {
 }
 
 static void HandleCaptureResult(capture::Image& img) {
-    ResolveUnsaved(false);  // the previous capture is about to be replaced
+    if (!ResolveUnsaved()) {  // the previous capture is about to be replaced
+        ShowToast(L"저장하지 않은 이전 캡처를 유지하고, 새 캡처는 취소했습니다.");
+        return;
+    }
     ComPtr<IWICBitmap> bmp;
     if (FAILED(g.wic->CreateBitmapFromMemory(img.width, img.height, GUID_WICPixelFormat32bppPBGRA, img.width * 4,
             static_cast<UINT>(img.pixels.size() * 4), reinterpret_cast<BYTE*>(img.pixels.data()), &bmp))) {
@@ -1524,7 +1575,7 @@ static void ToggleFullscreen();
 
 // Ctrl+N: close the current file and go back to the start screen.
 static void GoHome() {
-    if (!ResolveUnsaved(true)) return;
+    if (!ResolveUnsaved()) return;
     CloseMedia();
     g.files.clear();
     g.fileIndex = -1;
@@ -1809,12 +1860,45 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             RECT rc = ClientRect();
             pt = { rc.right / 2, rc.bottom / 2 };
             ClientToScreen(hwnd, &pt);
+        } else {
+            POINT cp = pt;  // title bar / borders keep the standard window menu
+            ScreenToClient(hwnd, &cp);
+            RECT rc = ClientRect();
+            if (!PtInRect(&rc, cp)) break;
         }
         ShowContextMenu(pt);
         return 0;
     }
     case WM_COMMAND:
         OnCommand(LOWORD(wParam));
+        return 0;
+    // System move/size loops and the window menu are modal too: no capture hotkeys meanwhile.
+    case WM_ENTERSIZEMOVE:
+    case WM_ENTERMENULOOP:
+        ++g.modal;
+        break;
+    case WM_EXITSIZEMOVE:
+    case WM_EXITMENULOOP:
+        if (g.modal > 0) --g.modal;
+        break;
+    case WM_COPYDATA: {  // a second BeetleView instance forwarded a file to open
+        auto* cds = reinterpret_cast<COPYDATASTRUCT*>(lParam);
+        if (cds && cds->dwData == 0x42564F50 /* 'BVOP' */ && cds->lpData && cds->cbData >= sizeof(wchar_t)) {
+            std::wstring path(static_cast<const wchar_t*>(cds->lpData), cds->cbData / sizeof(wchar_t));
+            path.resize(wcsnlen(path.c_str(), path.size()));
+            if (!path.empty()) {  // open after SendMessage returns, so the sender isn't blocked by dialogs
+                g.pendingOpen = path;
+                PostMessageW(hwnd, WM_APP_OPEN_PENDING, 0, 0);
+            }
+        }
+        return TRUE;
+    }
+    case WM_APP_OPEN_PENDING:
+        if (!g.pendingOpen.empty()) {
+            std::wstring p;
+            p.swap(g.pendingOpen);
+            OpenPath(p);
+        }
         return 0;
     case WM_APP_MEDIA:
         if (lParam != g.engineGen || !g.engine) return 0;
@@ -1842,7 +1926,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         }
         return 0;
     case WM_CLOSE:
-        if (!ResolveUnsaved(true)) return 0;  // a delayed capture notices the closed window and aborts
+        if (!ResolveUnsaved()) return 0;  // a delayed capture notices the closed window and aborts
         DestroyWindow(hwnd);
         return 0;
     case WM_DESTROY:
@@ -1861,6 +1945,35 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
 // ---------------------------------------------------------------------------
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
+    // Single instance: the capture hotkeys can only belong to one process, so a second launch
+    // hands its file to the running window and exits.
+    HANDLE instanceMutex = CreateMutexW(nullptr, FALSE, L"Local\\BeetleView.SingleInstance");
+    if (instanceMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+        HWND existing = nullptr;
+        for (int i = 0; i < 20 && !existing; ++i) {  // the first instance may still be starting
+            existing = FindWindowW(kMainClass, nullptr);
+            if (!existing) Sleep(100);
+        }
+        if (existing) {
+            int n = 0;
+            LPWSTR* args = CommandLineToArgvW(GetCommandLineW(), &n);
+            if (args && n > 1 && args[1][0] != L'\0') {
+                std::error_code ec;
+                std::wstring full = fs::absolute(fs::path(args[1]), ec).wstring();
+                if (ec) full = args[1];
+                COPYDATASTRUCT cds{ 0x42564F50, static_cast<DWORD>((full.size() + 1) * sizeof(wchar_t)),
+                                    const_cast<wchar_t*>(full.c_str()) };
+                SendMessageTimeoutW(existing, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&cds), SMTO_ABORTIFHUNG, 3000, nullptr);
+            }
+            if (args) LocalFree(args);
+            if (IsIconic(existing)) ShowWindow(existing, SW_RESTORE);
+            SetForegroundWindow(existing);
+            CloseHandle(instanceMutex);
+            return 0;
+        }
+    }
+
     if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return 1;
     MFStartup(MF_VERSION);
 
@@ -1927,5 +2040,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     g = App{};  // release COM objects before shutdown
     MFShutdown();
     CoUninitialize();
+    if (instanceMutex) CloseHandle(instanceMutex);
     return 0;
 }

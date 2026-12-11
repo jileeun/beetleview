@@ -222,6 +222,7 @@ struct Overlay {
     float dpi = 1.0f;
 
     POINT cur{};                     // cursor, overlay coords
+    bool pressed = false;            // left button went down on the overlay (ignore stray button-ups)
     bool dragging = false;
     bool moved = false;
     POINT anchor{};
@@ -445,9 +446,12 @@ LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         if (o->dragging) {
             if (o->mode == Mode::Region) {
                 if (std::abs(o->cur.x - o->anchor.x) > 2 || std::abs(o->cur.y - o->anchor.y) > 2) o->moved = true;
-                // Dragging from x=400 to x=700 selects exactly 300 px.
-                o->sel = { std::min(o->anchor.x, o->cur.x), std::min(o->anchor.y, o->cur.y),
-                           std::max(o->anchor.x, o->cur.x), std::max(o->anchor.y, o->cur.y) };
+                // Dragging from x=400 to x=700 selects exactly 300 px; reaching the last
+                // pixel row/column of the screen includes it.
+                LONG right = std::max(o->anchor.x, o->cur.x), bottom = std::max(o->anchor.y, o->cur.y);
+                if (right >= o->screen.w - 1) right = o->screen.w;
+                if (bottom >= o->screen.h - 1) bottom = o->screen.h;
+                o->sel = { std::min(o->anchor.x, o->cur.x), std::min(o->anchor.y, o->cur.y), right, bottom };
             } else if (o->mode == Mode::Freehand) {
                 o->path.push_back(o->cur);
                 o->moved = true;
@@ -458,6 +462,7 @@ LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
     }
     case WM_LBUTTONDOWN:
         o->cur = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+        o->pressed = true;
         if (o->mode == Mode::Region || o->mode == Mode::Freehand) {
             o->dragging = true;
             o->moved = false;
@@ -468,6 +473,9 @@ LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         }
         return 0;
     case WM_LBUTTONUP: {
+        // A button held down in another app while the overlay appeared must not pick anything.
+        if (!o->pressed) return 0;
+        o->pressed = false;
         o->cur = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
         bool wasDragging = o->dragging;
         o->dragging = false;
@@ -508,6 +516,7 @@ LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
     case WM_RBUTTONUP:
         if (o->dragging) {
             o->dragging = false;
+            o->pressed = false;  // the pending left-button release must not capture anything
             o->path.clear();
             ReleaseCapture();
             InvalidateRect(hwnd, nullptr, FALSE);
