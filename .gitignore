@@ -1,0 +1,14 @@
+# Build output
+build/
+out/
+*.obj
+*.pdb
+*.ilk
+*.exe
+*.res
+
+# Visual Studio / CMake
+.vs/
+*.user
+CMakeSettings.json
+CMakeUserPresets.json

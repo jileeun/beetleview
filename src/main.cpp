@@ -1,0 +1,1217 @@
+// BeetleView (비틀뷰) - lightweight image / GIF / video viewer for Windows.
+// Pure Win32 + Direct2D + WIC + Media Foundation. No third-party dependencies.
+
+#ifndef UNICODE
+#define UNICODE
+#endif
+#ifndef _UNICODE
+#define _UNICODE
+#endif
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+
+#include <windows.h>
+#include <windowsx.h>
+#include <shellapi.h>
+#include <shobjidl.h>
+#include <shlwapi.h>
+#include <wrl/client.h>
+#include <d2d1_1.h>
+#include <dwrite.h>
+#include <wincodec.h>
+#include <mfapi.h>
+#include <mfmediaengine.h>
+#include <dxgiformat.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+#pragma comment(lib, "d2d1.lib")
+#pragma comment(lib, "dwrite.lib")
+#pragma comment(lib, "windowscodecs.lib")
+#pragma comment(lib, "mfplat.lib")
+#pragma comment(lib, "mfuuid.lib")
+#pragma comment(lib, "shlwapi.lib")
+#pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "oleaut32.lib")
+#pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "user32.lib")
+#pragma comment(lib, "gdi32.lib")
+
+using Microsoft::WRL::ComPtr;
+namespace fs = std::filesystem;
+
+#define HR(x) do { HRESULT hr_ = (x); if (FAILED(hr_)) return hr_; } while (0)
+
+static const wchar_t* kAppName = L"BeetleView";
+static const wchar_t* kMainClass = L"BeetleViewMain";
+static const wchar_t* kVideoClass = L"BeetleViewVideo";
+
+constexpr UINT WM_APP_MEDIA = WM_APP + 1;        // wParam = MF event, lParam = generation
+constexpr UINT WM_APP_VIDEO_CLICK = WM_APP + 2;
+constexpr UINT WM_APP_VIDEO_DBLCLK = WM_APP + 3;
+constexpr UINT_PTR TIMER_GIF = 1;
+constexpr UINT_PTR TIMER_VIDEO_UI = 2;
+
+enum class MediaKind { None, Image, Gif, Video };
+
+struct GifFrameInfo {
+    UINT left = 0, top = 0, width = 0, height = 0;
+    UINT delayMs = 100;
+    UINT disposal = 0;
+};
+
+// ---------------------------------------------------------------------------
+// Media Engine event sink: forwards events to the UI thread.
+// ---------------------------------------------------------------------------
+class EngineNotify : public IMFMediaEngineNotify {
+public:
+    EngineNotify(HWND hwnd, LONG_PTR gen) : hwnd_(hwnd), gen_(gen) {}
+    STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(IMFMediaEngineNotify)) {
+            *ppv = static_cast<IMFMediaEngineNotify*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    STDMETHODIMP_(ULONG) AddRef() override { return InterlockedIncrement(&ref_); }
+    STDMETHODIMP_(ULONG) Release() override {
+        LONG r = InterlockedDecrement(&ref_);
+        if (r == 0) delete this;
+        return r;
+    }
+    STDMETHODIMP EventNotify(DWORD event, DWORD_PTR, DWORD) override {
+        PostMessageW(hwnd_, WM_APP_MEDIA, event, gen_);
+        return S_OK;
+    }
+private:
+    LONG ref_ = 1;
+    HWND hwnd_;
+    LONG_PTR gen_;
+};
+
+// ---------------------------------------------------------------------------
+// Application state
+// ---------------------------------------------------------------------------
+struct App {
+    HWND hwnd = nullptr;
+    HWND videoWnd = nullptr;
+    float dpi = 1.0f;
+
+    ComPtr<ID2D1Factory1> d2d;
+    ComPtr<IDWriteFactory> dwrite;
+    ComPtr<IWICImagingFactory> wic;
+    ComPtr<ID2D1HwndRenderTarget> rt;
+    ComPtr<ID2D1DeviceContext> dc;
+    ComPtr<ID2D1SolidColorBrush> brush;
+    ComPtr<IDWriteTextFormat> fontUi, fontCenter, fontTitle, fontBar;
+
+    // Folder navigation
+    std::vector<std::wstring> files;
+    int fileIndex = -1;
+
+    MediaKind kind = MediaKind::None;
+    std::wstring errorText;
+    bool showHelp = false;
+
+    // Shared image view
+    ComPtr<ID2D1Bitmap> bitmap;
+    UINT imgW = 0, imgH = 0;
+    bool fit = true;
+    float scale = 1.0f, offX = 0, offY = 0;
+    bool dragging = false;
+    POINT dragStart{};
+    float dragOffX = 0, dragOffY = 0;
+
+    // Static image
+    ComPtr<IWICBitmap> image;
+
+    // GIF
+    std::vector<BYTE> gifData;
+    ComPtr<IWICStream> gifStream;
+    ComPtr<IWICBitmapDecoder> gifDecoder;
+    std::vector<GifFrameInfo> gifFrames;
+    std::vector<uint32_t> canvas, prevCanvas;
+    int gifIndex = -1;
+    bool gifPaused = false;
+    bool bitmapDirty = false;
+
+    // Video
+    ComPtr<IMFMediaEngine> engine;
+    LONG_PTR engineGen = 0;
+    bool videoReady = false;
+    DWORD vidW = 0, vidH = 0;
+    bool seeking = false;
+    bool muted = false;
+    double volume = 0.8;
+
+    // Fullscreen
+    bool fullscreen = false;
+    WINDOWPLACEMENT prevPlacement{ sizeof(WINDOWPLACEMENT) };
+};
+
+static App g;
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+static std::wstring ToLower(std::wstring s) {
+    for (auto& c : s) c = static_cast<wchar_t>(towlower(c));
+    return s;
+}
+
+static MediaKind KindFromPath(const std::wstring& path) {
+    std::wstring ext = ToLower(fs::path(path).extension().wstring());
+    static const wchar_t* images[] = { L".jpg", L".jpeg", L".jpe", L".jfif", L".png", L".bmp", L".dib",
+        L".tif", L".tiff", L".ico", L".webp", L".heic", L".heif", L".avif", L".jxr", L".wdp", L".dds" };
+    static const wchar_t* videos[] = { L".mp4", L".m4v", L".mov", L".wmv", L".avi", L".mkv", L".webm",
+        L".mpg", L".mpeg", L".ts", L".m2ts", L".mts", L".3gp", L".3g2", L".asf" };
+    if (ext == L".gif") return MediaKind::Gif;
+    for (auto e : images) if (ext == e) return MediaKind::Image;
+    for (auto e : videos) if (ext == e) return MediaKind::Video;
+    return MediaKind::None;
+}
+
+static UINT ReadMetaUInt(IWICMetadataQueryReader* r, const wchar_t* name, UINT def) {
+    if (!r) return def;
+    PROPVARIANT v;
+    PropVariantInit(&v);
+    UINT out = def;
+    if (SUCCEEDED(r->GetMetadataByName(name, &v))) {
+        switch (v.vt) {
+        case VT_UI1: out = v.bVal; break;
+        case VT_UI2: out = v.uiVal; break;
+        case VT_UI4: out = v.ulVal; break;
+        case VT_I2: out = static_cast<UINT>(v.iVal); break;
+        case VT_I4: out = static_cast<UINT>(v.lVal); break;
+        default: break;
+        }
+    }
+    PropVariantClear(&v);
+    return out;
+}
+
+static bool ReadAllBytes(const std::wstring& path, std::vector<BYTE>& out) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER size{};
+    bool ok = GetFileSizeEx(h, &size) && size.QuadPart > 0 && size.QuadPart < (1LL << 31);
+    if (ok) {
+        out.resize(static_cast<size_t>(size.QuadPart));
+        DWORD read = 0;
+        ok = ReadFile(h, out.data(), static_cast<DWORD>(out.size()), &read, nullptr) && read == out.size();
+    }
+    CloseHandle(h);
+    return ok;
+}
+
+static std::wstring FormatTime(double sec) {
+    if (!std::isfinite(sec) || sec < 0) return L"--:--";
+    long long s = static_cast<long long>(sec);
+    wchar_t buf[32];
+    if (s >= 3600) swprintf_s(buf, L"%lld:%02lld:%02lld", s / 3600, (s / 60) % 60, s % 60);
+    else swprintf_s(buf, L"%02lld:%02lld", s / 60, s % 60);
+    return buf;
+}
+
+static float BarHeight() { return 40.0f * g.dpi; }
+
+static RECT ClientRect() {
+    RECT rc{};
+    GetClientRect(g.hwnd, &rc);
+    return rc;
+}
+
+static void Invalidate() { InvalidateRect(g.hwnd, nullptr, FALSE); }
+
+// ---------------------------------------------------------------------------
+// Title / view
+// ---------------------------------------------------------------------------
+static void UpdateTitle() {
+    std::wstring t;
+    if (g.fileIndex >= 0 && g.fileIndex < static_cast<int>(g.files.size())) {
+        t = fs::path(g.files[g.fileIndex]).filename().wstring();
+        t += L"  (" + std::to_wstring(g.fileIndex + 1) + L"/" + std::to_wstring(g.files.size()) + L")";
+        if ((g.kind == MediaKind::Image || g.kind == MediaKind::Gif) && g.imgW) {
+            t += L"  " + std::to_wstring(g.imgW) + L"x" + std::to_wstring(g.imgH);
+            t += L"  " + std::to_wstring(static_cast<int>(std::lround(g.scale * 100))) + L"%";
+            if (g.kind == MediaKind::Gif) {
+                if (g.gifPaused)  // frame number only while paused; it would go stale during playback
+                    t += L"  [" + std::to_wstring(g.gifIndex + 1) + L"/" + std::to_wstring(g.gifFrames.size()) + L"]";
+                else
+                    t += L"  " + std::to_wstring(g.gifFrames.size()) + L" frames";
+            }
+        }
+        t += L" - ";
+    }
+    t += kAppName;
+    SetWindowTextW(g.hwnd, t.c_str());
+}
+
+static void FitView() {
+    if (!g.imgW || !g.imgH) return;
+    RECT rc = ClientRect();
+    float vw = static_cast<float>(rc.right), vh = static_cast<float>(rc.bottom);
+    float s = std::min(vw / g.imgW, vh / g.imgH);
+    if (s > 1.0f) s = 1.0f;  // don't upscale small images when fitting
+    if (s <= 0) s = 1.0f;
+    g.scale = s;
+    g.offX = (vw - g.imgW * s) / 2;
+    g.offY = (vh - g.imgH * s) / 2;
+    g.fit = true;
+}
+
+static void ActualSize() {
+    RECT rc = ClientRect();
+    g.scale = 1.0f;
+    g.offX = (rc.right - static_cast<float>(g.imgW)) / 2;
+    g.offY = (rc.bottom - static_cast<float>(g.imgH)) / 2;
+    g.fit = false;
+}
+
+static void ZoomAt(float factor, float cx, float cy) {
+    if (!g.imgW) return;
+    float ns = std::clamp(g.scale * factor, 0.01f, 64.0f);
+    g.offX = cx - (cx - g.offX) * ns / g.scale;
+    g.offY = cy - (cy - g.offY) * ns / g.scale;
+    g.scale = ns;
+    g.fit = false;
+    UpdateTitle();
+    Invalidate();
+}
+
+// ---------------------------------------------------------------------------
+// Static images (WIC)
+// ---------------------------------------------------------------------------
+static HRESULT ApplyTransform(ComPtr<IWICBitmap>& bmp, WICBitmapTransformOptions opt) {
+    ComPtr<IWICBitmapFlipRotator> rot;
+    HR(g.wic->CreateBitmapFlipRotator(&rot));
+    HR(rot->Initialize(bmp.Get(), opt));
+    ComPtr<IWICBitmap> out;
+    HR(g.wic->CreateBitmapFromSource(rot.Get(), WICBitmapCacheOnLoad, &out));
+    bmp = out;
+    return S_OK;
+}
+
+static HRESULT LoadImageFile(const std::wstring& path) {
+    ComPtr<IWICBitmapDecoder> dec;
+    HR(g.wic->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnLoad, &dec));
+    ComPtr<IWICBitmapFrameDecode> frame;
+    HR(dec->GetFrame(0, &frame));
+
+    UINT orient = 1;
+    ComPtr<IWICMetadataQueryReader> q;
+    if (SUCCEEDED(frame->GetMetadataQueryReader(&q))) {
+        orient = ReadMetaUInt(q.Get(), L"System.Photo.Orientation", 0);
+        if (!orient) orient = ReadMetaUInt(q.Get(), L"/app1/ifd/{ushort=274}", 1);
+    }
+
+    ComPtr<IWICBitmapSource> src = frame;
+    UINT w = 0, h = 0;
+    HR(src->GetSize(&w, &h));
+    const UINT maxDim = 16384;  // Direct2D texture limit on most GPUs
+    if (w > maxDim || h > maxDim) {
+        double s = static_cast<double>(maxDim) / std::max(w, h);
+        ComPtr<IWICBitmapScaler> scaler;
+        HR(g.wic->CreateBitmapScaler(&scaler));
+        HR(scaler->Initialize(src.Get(), std::max(1u, static_cast<UINT>(w * s)), std::max(1u, static_cast<UINT>(h * s)),
+            WICBitmapInterpolationModeFant));
+        src = scaler;
+    }
+
+    ComPtr<IWICFormatConverter> conv;
+    HR(g.wic->CreateFormatConverter(&conv));
+    HR(conv->Initialize(src.Get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0,
+        WICBitmapPaletteTypeMedianCut));
+    ComPtr<IWICBitmap> bmp;
+    HR(g.wic->CreateBitmapFromSource(conv.Get(), WICBitmapCacheOnLoad, &bmp));
+
+    // EXIF orientation: rotate first, then mirror.
+    switch (orient) {
+    case 2: HR(ApplyTransform(bmp, WICBitmapTransformFlipHorizontal)); break;
+    case 3: HR(ApplyTransform(bmp, WICBitmapTransformRotate180)); break;
+    case 4: HR(ApplyTransform(bmp, WICBitmapTransformFlipVertical)); break;
+    case 5: HR(ApplyTransform(bmp, WICBitmapTransformRotate90));
+            HR(ApplyTransform(bmp, WICBitmapTransformFlipHorizontal)); break;
+    case 6: HR(ApplyTransform(bmp, WICBitmapTransformRotate90)); break;
+    case 7: HR(ApplyTransform(bmp, WICBitmapTransformRotate270));
+            HR(ApplyTransform(bmp, WICBitmapTransformFlipHorizontal)); break;
+    case 8: HR(ApplyTransform(bmp, WICBitmapTransformRotate270)); break;
+    default: break;
+    }
+
+    HR(bmp->GetSize(&g.imgW, &g.imgH));
+    g.image = bmp;
+    return S_OK;
+}
+
+// ---------------------------------------------------------------------------
+// Animated GIF (frames composited on the fly)
+// ---------------------------------------------------------------------------
+static HRESULT GifRenderFrame(int i) {
+    const GifFrameInfo& f = g.gifFrames[i];
+    if (f.disposal == 3) g.prevCanvas = g.canvas;
+
+    ComPtr<IWICBitmapFrameDecode> frame;
+    HR(g.gifDecoder->GetFrame(i, &frame));
+    ComPtr<IWICFormatConverter> conv;
+    HR(g.wic->CreateFormatConverter(&conv));
+    HR(conv->Initialize(frame.Get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0,
+        WICBitmapPaletteTypeCustom));
+    UINT fw = 0, fh = 0;
+    HR(conv->GetSize(&fw, &fh));
+    std::vector<uint32_t> px(static_cast<size_t>(fw) * fh);
+    HR(conv->CopyPixels(nullptr, fw * 4, static_cast<UINT>(px.size() * 4), reinterpret_cast<BYTE*>(px.data())));
+
+    const UINT W = g.imgW, H = g.imgH;
+    for (UINT y = 0; y < fh; ++y) {
+        UINT cy = f.top + y;
+        if (cy >= H) break;
+        for (UINT x = 0; x < fw; ++x) {
+            UINT cx = f.left + x;
+            if (cx >= W) break;
+            uint32_t s = px[static_cast<size_t>(y) * fw + x];
+            uint32_t a = s >> 24;
+            if (a == 0) continue;
+            uint32_t& d = g.canvas[static_cast<size_t>(cy) * W + cx];
+            if (a == 255) { d = s; continue; }
+            uint32_t inv = 255 - a, out = 0;
+            for (int sh = 0; sh < 32; sh += 8) {
+                uint32_t c = ((s >> sh) & 0xFF) + (((d >> sh) & 0xFF) * inv + 127) / 255;
+                out |= std::min(c, 255u) << sh;
+            }
+            d = out;
+        }
+    }
+    return S_OK;
+}
+
+static void GifDisposeCurrent() {
+    if (g.gifIndex < 0) return;
+    const GifFrameInfo& f = g.gifFrames[g.gifIndex];
+    if (f.disposal == 2) {
+        for (UINT y = f.top; y < std::min(f.top + f.height, g.imgH); ++y)
+            for (UINT x = f.left; x < std::min(f.left + f.width, g.imgW); ++x)
+                g.canvas[static_cast<size_t>(y) * g.imgW + x] = 0;
+    } else if (f.disposal == 3 && g.prevCanvas.size() == g.canvas.size()) {
+        g.canvas.swap(g.prevCanvas);
+    }
+}
+
+static void GifGoto(int target) {
+    int n = static_cast<int>(g.gifFrames.size());
+    if (n == 0) return;
+    target = ((target % n) + n) % n;
+    if (target == g.gifIndex) return;
+    if (target < g.gifIndex) {
+        std::fill(g.canvas.begin(), g.canvas.end(), 0u);
+        g.gifIndex = -1;
+    }
+    while (g.gifIndex < target) {
+        GifDisposeCurrent();
+        ++g.gifIndex;
+        GifRenderFrame(g.gifIndex);
+    }
+    g.bitmapDirty = true;
+}
+
+static void GifScheduleNext() {
+    if (g.kind != MediaKind::Gif || g.gifPaused || g.gifIndex < 0) return;
+    SetTimer(g.hwnd, TIMER_GIF, g.gifFrames[g.gifIndex].delayMs, nullptr);
+}
+
+// Returns S_FALSE when the GIF has a single frame (caller loads it as a still image).
+static HRESULT LoadGif(const std::wstring& path) {
+    if (!ReadAllBytes(path, g.gifData)) return HRESULT_FROM_WIN32(GetLastError());
+    HR(g.wic->CreateStream(&g.gifStream));
+    HR(g.gifStream->InitializeFromMemory(g.gifData.data(), static_cast<DWORD>(g.gifData.size())));
+    HR(g.wic->CreateDecoderFromStream(g.gifStream.Get(), nullptr, WICDecodeMetadataCacheOnLoad, &g.gifDecoder));
+
+    UINT n = 0;
+    HR(g.gifDecoder->GetFrameCount(&n));
+    if (n <= 1) return S_FALSE;
+
+    ComPtr<IWICMetadataQueryReader> gq;
+    g.gifDecoder->GetMetadataQueryReader(&gq);
+    UINT W = ReadMetaUInt(gq.Get(), L"/logscrdesc/Width", 0);
+    UINT H = ReadMetaUInt(gq.Get(), L"/logscrdesc/Height", 0);
+
+    g.gifFrames.clear();
+    for (UINT i = 0; i < n; ++i) {
+        ComPtr<IWICBitmapFrameDecode> frame;
+        HR(g.gifDecoder->GetFrame(i, &frame));
+        ComPtr<IWICMetadataQueryReader> q;
+        frame->GetMetadataQueryReader(&q);
+        GifFrameInfo f;
+        frame->GetSize(&f.width, &f.height);
+        f.left = ReadMetaUInt(q.Get(), L"/imgdesc/Left", 0);
+        f.top = ReadMetaUInt(q.Get(), L"/imgdesc/Top", 0);
+        UINT delay = ReadMetaUInt(q.Get(), L"/grctlext/Delay", 10);  // 1/100 s
+        f.delayMs = (delay <= 1) ? 100 : delay * 10;                  // browsers treat 0/1 as 100 ms
+        f.disposal = ReadMetaUInt(q.Get(), L"/grctlext/Disposal", 0);
+        W = std::max(W, f.left + f.width);
+        H = std::max(H, f.top + f.height);
+        g.gifFrames.push_back(f);
+    }
+    if (!W || !H) return E_FAIL;
+
+    g.imgW = W;
+    g.imgH = H;
+    g.canvas.assign(static_cast<size_t>(W) * H, 0u);
+    g.gifIndex = -1;
+    g.gifPaused = false;
+    GifGoto(0);
+    GifScheduleNext();
+    return S_OK;
+}
+
+// ---------------------------------------------------------------------------
+// Video (Media Foundation Media Engine, rendering into a child window)
+// ---------------------------------------------------------------------------
+static void ApplyVolume() {
+    if (g.engine) g.engine->SetVolume(g.muted ? 0.0 : g.volume);
+}
+
+static void LayoutVideo() {
+    if (g.kind != MediaKind::Video || !g.videoReady || !g.vidW || !g.vidH) {
+        ShowWindow(g.videoWnd, SW_HIDE);
+        return;
+    }
+    RECT rc = ClientRect();
+    float vw = static_cast<float>(rc.right);
+    float vh = std::max(1.0f, rc.bottom - BarHeight());
+    float s = std::min(vw / g.vidW, vh / g.vidH);
+    int w = std::max(1, static_cast<int>(std::lround(g.vidW * s)));
+    int h = std::max(1, static_cast<int>(std::lround(g.vidH * s)));
+    int x = static_cast<int>((vw - w) / 2), y = static_cast<int>((vh - h) / 2);
+    SetWindowPos(g.videoWnd, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+
+    ComPtr<IMFMediaEngineEx> ex;
+    if (g.engine && SUCCEEDED(g.engine.As(&ex))) {
+        RECT dst{ 0, 0, w, h };
+        MFARGB border{ 0, 0, 0, 255 };
+        ex->UpdateVideoStream(nullptr, &dst, &border);
+    }
+}
+
+static HRESULT LoadVideo(const std::wstring& path) {
+    ComPtr<IMFMediaEngineClassFactory> factory;
+    HR(CoCreateInstance(CLSID_MFMediaEngineClassFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)));
+
+    ++g.engineGen;
+    ComPtr<EngineNotify> notify;
+    notify.Attach(new EngineNotify(g.hwnd, g.engineGen));
+
+    ComPtr<IMFAttributes> attr;
+    HR(MFCreateAttributes(&attr, 3));
+    HR(attr->SetUnknown(MF_MEDIA_ENGINE_CALLBACK, notify.Get()));
+    HR(attr->SetUINT64(MF_MEDIA_ENGINE_PLAYBACK_HWND, reinterpret_cast<UINT64>(g.videoWnd)));
+    HR(attr->SetUINT32(MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM));
+    HR(factory->CreateInstance(0, attr.Get(), &g.engine));
+
+    ApplyVolume();
+    g.engine->SetAutoPlay(TRUE);
+    BSTR src = SysAllocString(path.c_str());
+    HRESULT hr = g.engine->SetSource(src);
+    SysFreeString(src);
+    HR(hr);
+    SetTimer(g.hwnd, TIMER_VIDEO_UI, 250, nullptr);
+    return S_OK;
+}
+
+static void TogglePlay() {
+    if (g.kind == MediaKind::Gif) {
+        g.gifPaused = !g.gifPaused;
+        if (g.gifPaused) KillTimer(g.hwnd, TIMER_GIF);
+        else GifScheduleNext();
+        UpdateTitle();
+        Invalidate();
+    } else if (g.kind == MediaKind::Video && g.engine) {
+        if (g.engine->IsPaused() || g.engine->IsEnded()) {
+            if (g.engine->IsEnded()) g.engine->SetCurrentTime(0);
+            g.engine->Play();
+        } else {
+            g.engine->Pause();
+        }
+        Invalidate();
+    }
+}
+
+static void SeekBy(double delta) {
+    if (!g.engine) return;
+    double dur = g.engine->GetDuration();
+    double t = g.engine->GetCurrentTime() + delta;
+    if (std::isfinite(dur)) t = std::min(t, dur);
+    g.engine->SetCurrentTime(std::max(0.0, t));
+    Invalidate();
+}
+
+// Track geometry of the video control bar (shared by drawing and hit-testing).
+static void TrackRange(float& x0, float& x1) {
+    RECT rc = ClientRect();
+    float H = BarHeight();
+    x0 = H + 6 * g.dpi;
+    x1 = rc.right - 210 * g.dpi;
+    if (x1 < x0 + 40 * g.dpi) x1 = x0 + 40 * g.dpi;
+}
+
+static void SeekToX(int x) {
+    if (!g.engine) return;
+    double dur = g.engine->GetDuration();
+    if (!std::isfinite(dur) || dur <= 0) return;
+    float x0, x1;
+    TrackRange(x0, x1);
+    double r = std::clamp((x - x0) / (x1 - x0), 0.0f, 1.0f);
+    g.engine->SetCurrentTime(r * dur);
+    Invalidate();
+}
+
+// ---------------------------------------------------------------------------
+// Loading / navigation
+// ---------------------------------------------------------------------------
+static void CloseMedia() {
+    KillTimer(g.hwnd, TIMER_GIF);
+    KillTimer(g.hwnd, TIMER_VIDEO_UI);
+    if (g.engine) {
+        g.engine->Shutdown();
+        g.engine.Reset();
+    }
+    ShowWindow(g.videoWnd, SW_HIDE);
+    g.videoReady = false;
+    g.vidW = g.vidH = 0;
+    g.seeking = false;
+
+    g.bitmap.Reset();
+    g.image.Reset();
+    g.gifDecoder.Reset();
+    g.gifStream.Reset();
+    g.gifData.clear();
+    g.gifFrames.clear();
+    g.canvas.clear();
+    g.prevCanvas.clear();
+    g.gifIndex = -1;
+    g.imgW = g.imgH = 0;
+    g.dragging = false;
+    g.kind = MediaKind::None;
+    g.errorText.clear();
+}
+
+static void LoadCurrent() {
+    CloseMedia();
+    if (g.fileIndex < 0 || g.fileIndex >= static_cast<int>(g.files.size())) return;
+    const std::wstring& path = g.files[g.fileIndex];
+    MediaKind kind = KindFromPath(path);
+    HRESULT hr = E_FAIL;
+    g.kind = kind;
+    switch (kind) {
+    case MediaKind::Image:
+        hr = LoadImageFile(path);
+        break;
+    case MediaKind::Gif:
+        hr = LoadGif(path);
+        if (hr == S_FALSE || FAILED(hr)) {  // single frame (or odd file): show as still image
+            CloseMedia();
+            g.kind = MediaKind::Image;
+            hr = LoadImageFile(path);
+        }
+        break;
+    case MediaKind::Video:
+        hr = LoadVideo(path);
+        break;
+    default:
+        break;
+    }
+    if (FAILED(hr)) {
+        CloseMedia();
+        g.kind = kind;
+        wchar_t buf[64];
+        swprintf_s(buf, L" (0x%08X)", static_cast<unsigned>(hr));
+        g.errorText = L"파일을 열 수 없습니다" + std::wstring(buf) + L"\n" + fs::path(path).filename().wstring();
+    } else if (g.kind == MediaKind::Image || g.kind == MediaKind::Gif) {
+        FitView();
+    }
+    UpdateTitle();
+    Invalidate();
+}
+
+static void BuildFileList(const std::wstring& input) {
+    g.files.clear();
+    g.fileIndex = -1;
+    std::error_code ec;
+    fs::path p = fs::absolute(fs::path(input), ec);
+    if (ec) p = fs::path(input);
+    try {
+        for (auto& e : fs::directory_iterator(p.parent_path(), fs::directory_options::skip_permission_denied, ec)) {
+            std::error_code ec2;
+            if (!e.is_regular_file(ec2)) continue;
+            if (KindFromPath(e.path().wstring()) != MediaKind::None) g.files.push_back(e.path().wstring());
+        }
+    } catch (...) {
+    }
+    std::sort(g.files.begin(), g.files.end(), [](const std::wstring& a, const std::wstring& b) {
+        return StrCmpLogicalW(fs::path(a).filename().c_str(), fs::path(b).filename().c_str()) < 0;
+    });
+    for (size_t i = 0; i < g.files.size(); ++i) {
+        if (_wcsicmp(g.files[i].c_str(), p.wstring().c_str()) == 0) {
+            g.fileIndex = static_cast<int>(i);
+            break;
+        }
+    }
+    if (g.fileIndex < 0) {  // unknown extension or listing failed: still try to open it
+        g.files.insert(g.files.begin(), p.wstring());
+        g.fileIndex = 0;
+    }
+}
+
+static void OpenPath(const std::wstring& path) {
+    BuildFileList(path);
+    LoadCurrent();
+}
+
+static void Navigate(int delta) {
+    int n = static_cast<int>(g.files.size());
+    if (n == 0) return;
+    g.fileIndex = ((g.fileIndex + delta) % n + n) % n;
+    LoadCurrent();
+}
+
+static void NavigateTo(int index) {
+    if (g.files.empty()) return;
+    g.fileIndex = std::clamp(index, 0, static_cast<int>(g.files.size()) - 1);
+    LoadCurrent();
+}
+
+static void ShowOpenDialog() {
+    ComPtr<IFileOpenDialog> dlg;
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg)))) return;
+    COMDLG_FILTERSPEC filters[] = {
+        { L"지원되는 모든 파일", L"*.jpg;*.jpeg;*.jpe;*.jfif;*.png;*.bmp;*.dib;*.gif;*.tif;*.tiff;*.ico;*.webp;*.heic;*.heif;*.avif;*.jxr;*.wdp;*.dds;"
+                                L"*.mp4;*.m4v;*.mov;*.wmv;*.avi;*.mkv;*.webm;*.mpg;*.mpeg;*.ts;*.m2ts;*.mts;*.3gp;*.3g2;*.asf" },
+        { L"이미지", L"*.jpg;*.jpeg;*.jpe;*.jfif;*.png;*.bmp;*.dib;*.tif;*.tiff;*.ico;*.webp;*.heic;*.heif;*.avif;*.jxr;*.wdp;*.dds" },
+        { L"GIF", L"*.gif" },
+        { L"동영상", L"*.mp4;*.m4v;*.mov;*.wmv;*.avi;*.mkv;*.webm;*.mpg;*.mpeg;*.ts;*.m2ts;*.mts;*.3gp;*.3g2;*.asf" },
+        { L"모든 파일", L"*.*" },
+    };
+    dlg->SetFileTypes(ARRAYSIZE(filters), filters);
+    dlg->SetTitle(L"BeetleView - 파일 열기");
+    if (FAILED(dlg->Show(g.hwnd))) return;
+    ComPtr<IShellItem> item;
+    if (FAILED(dlg->GetResult(&item))) return;
+    PWSTR p = nullptr;
+    if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &p))) {
+        OpenPath(p);
+        CoTaskMemFree(p);
+    }
+}
+
+static void ToggleFullscreen() {
+    DWORD style = GetWindowLongW(g.hwnd, GWL_STYLE);
+    if (!g.fullscreen) {
+        MONITORINFO mi{ sizeof(mi) };
+        if (GetWindowPlacement(g.hwnd, &g.prevPlacement) &&
+            GetMonitorInfoW(MonitorFromWindow(g.hwnd, MONITOR_DEFAULTTOPRIMARY), &mi)) {
+            SetWindowLongW(g.hwnd, GWL_STYLE, style & ~WS_OVERLAPPEDWINDOW);
+            SetWindowPos(g.hwnd, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top,
+                mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top,
+                SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+            g.fullscreen = true;
+        }
+    } else {
+        SetWindowLongW(g.hwnd, GWL_STYLE, style | WS_OVERLAPPEDWINDOW);
+        SetWindowPlacement(g.hwnd, &g.prevPlacement);
+        SetWindowPos(g.hwnd, nullptr, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+        g.fullscreen = false;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rendering
+// ---------------------------------------------------------------------------
+static HRESULT CreateFonts() {
+    g.fontUi.Reset(); g.fontCenter.Reset(); g.fontTitle.Reset(); g.fontBar.Reset();
+    const wchar_t* face = L"Malgun Gothic";
+    HR(g.dwrite->CreateTextFormat(face, nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_FONT_STRETCH_NORMAL, 14.0f * g.dpi, L"ko-kr", &g.fontUi));
+    HR(g.dwrite->CreateTextFormat(face, nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_FONT_STRETCH_NORMAL, 15.0f * g.dpi, L"ko-kr", &g.fontCenter));
+    g.fontCenter->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+    g.fontCenter->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    HR(g.dwrite->CreateTextFormat(face, nullptr, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_FONT_STRETCH_NORMAL, 34.0f * g.dpi, L"ko-kr", &g.fontTitle));
+    g.fontTitle->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+    HR(g.dwrite->CreateTextFormat(face, nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_FONT_STRETCH_NORMAL, 13.0f * g.dpi, L"ko-kr", &g.fontBar));
+    g.fontBar->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+    g.fontBar->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    return S_OK;
+}
+
+static HRESULT CreateDeviceResources() {
+    if (g.rt) return S_OK;
+    RECT rc = ClientRect();
+    D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties();
+    props.dpiX = props.dpiY = 96.0f;  // work in physical pixels
+    HR(g.d2d->CreateHwndRenderTarget(props,
+        D2D1::HwndRenderTargetProperties(g.hwnd, D2D1::SizeU(std::max<LONG>(1, rc.right), std::max<LONG>(1, rc.bottom))),
+        &g.rt));
+    g.rt.As(&g.dc);
+    HR(g.rt->CreateSolidColorBrush(D2D1::ColorF(D2D1::ColorF::White), &g.brush));
+    g.bitmapDirty = true;
+    return S_OK;
+}
+
+static void DiscardDeviceResources() {
+    g.bitmap.Reset();
+    g.brush.Reset();
+    g.dc.Reset();
+    g.rt.Reset();
+}
+
+static void EnsureBitmap() {
+    if (g.kind == MediaKind::Image && g.image && !g.bitmap) {
+        g.rt->CreateBitmapFromWicBitmap(g.image.Get(), nullptr, &g.bitmap);
+    } else if (g.kind == MediaKind::Gif && !g.canvas.empty()) {
+        if (!g.bitmap) {
+            D2D1_BITMAP_PROPERTIES bp = D2D1::BitmapProperties(
+                D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.0f, 96.0f);
+            g.rt->CreateBitmap(D2D1::SizeU(g.imgW, g.imgH), g.canvas.data(), g.imgW * 4, bp, &g.bitmap);
+            g.bitmapDirty = false;
+        } else if (g.bitmapDirty) {
+            g.bitmap->CopyFromMemory(nullptr, g.canvas.data(), g.imgW * 4);
+            g.bitmapDirty = false;
+        }
+    }
+}
+
+static void DrawLabel(const std::wstring& s, IDWriteTextFormat* fmt, D2D1_RECT_F r, D2D1::ColorF color) {
+    g.brush->SetColor(color);
+    g.rt->DrawTextW(s.c_str(), static_cast<UINT32>(s.size()), fmt, r, g.brush.Get());
+}
+
+static void FillBox(D2D1_RECT_F r, D2D1::ColorF color) {
+    g.brush->SetColor(color);
+    g.rt->FillRectangle(r, g.brush.Get());
+}
+
+static const wchar_t* kHelpText =
+    L"열기  Ctrl+O  ·  파일을 창에 끌어다 놓기\n"
+    L"이전 / 다음 파일  ← / →   (동영상: PgUp / PgDn)\n"
+    L"처음 / 마지막 파일  Home / End\n"
+    L"확대 / 축소  마우스 휠  ·  + / -\n"
+    L"창에 맞춤  0   ·   원본 크기  1   ·   이동  드래그\n"
+    L"재생 / 일시정지  Space  (GIF · 동영상)\n"
+    L"GIF 프레임 이동  ,  /  .\n"
+    L"동영상 탐색  ← / → (5초)  ·  볼륨  ↑ / ↓ · 휠  ·  음소거  M\n"
+    L"전체 화면  F · 더블클릭  ·  나가기  Esc\n"
+    L"도움말  F1";
+
+static void DrawImage() {
+    if (!g.bitmap) return;
+    D2D1_RECT_F dst = D2D1::RectF(g.offX, g.offY, g.offX + g.imgW * g.scale, g.offY + g.imgH * g.scale);
+    bool pixelated = g.scale >= 2.0f;
+    if (g.dc) {
+        g.dc->DrawBitmap(g.bitmap.Get(), &dst, 1.0f,
+            pixelated ? D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR : D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+            nullptr, nullptr);
+    } else {
+        g.rt->DrawBitmap(g.bitmap.Get(), dst, 1.0f,
+            pixelated ? D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR : D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+    }
+    if (g.kind == MediaKind::Gif && g.gifPaused) {
+        RECT rc = ClientRect();
+        D2D1_RECT_F r = D2D1::RectF(rc.right - 120 * g.dpi, 10 * g.dpi, rc.right - 10 * g.dpi, 40 * g.dpi);
+        g.brush->SetColor(D2D1::ColorF(0, 0, 0, 0.6f));
+        g.rt->FillRoundedRectangle(D2D1::RoundedRect(r, 6 * g.dpi, 6 * g.dpi), g.brush.Get());
+        DrawLabel(L"일시정지", g.fontCenter.Get(), r, D2D1::ColorF(D2D1::ColorF::White));
+    }
+}
+
+static void DrawVideoBar() {
+    RECT rc = ClientRect();
+    float H = BarHeight();
+    float top = rc.bottom - H;
+    FillBox(D2D1::RectF(0, top, static_cast<float>(rc.right), static_cast<float>(rc.bottom)), D2D1::ColorF(0x202020));
+    if (!g.engine) return;
+
+    // Play / pause glyph
+    float cx = H / 2, cy = top + H / 2, s = H * 0.25f;
+    g.brush->SetColor(D2D1::ColorF(0xEEEEEE));
+    if (g.engine->IsPaused() || g.engine->IsEnded()) {
+        ComPtr<ID2D1PathGeometry> geo;
+        ComPtr<ID2D1GeometrySink> sink;
+        if (SUCCEEDED(g.d2d->CreatePathGeometry(&geo)) && SUCCEEDED(geo->Open(&sink))) {
+            sink->BeginFigure(D2D1::Point2F(cx - s * 0.6f, cy - s), D2D1_FIGURE_BEGIN_FILLED);
+            sink->AddLine(D2D1::Point2F(cx - s * 0.6f, cy + s));
+            sink->AddLine(D2D1::Point2F(cx + s, cy));
+            sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink->Close();
+            g.rt->FillGeometry(geo.Get(), g.brush.Get());
+        }
+    } else {
+        g.rt->FillRectangle(D2D1::RectF(cx - s * 0.7f, cy - s, cx - s * 0.2f, cy + s), g.brush.Get());
+        g.rt->FillRectangle(D2D1::RectF(cx + s * 0.2f, cy - s, cx + s * 0.7f, cy + s), g.brush.Get());
+    }
+
+    // Progress track
+    double cur = g.engine->GetCurrentTime();
+    double dur = g.engine->GetDuration();
+    float x0, x1;
+    TrackRange(x0, x1);
+    float th = 4 * g.dpi;
+    FillBox(D2D1::RectF(x0, cy - th / 2, x1, cy + th / 2), D2D1::ColorF(0x555555));
+    if (std::isfinite(dur) && dur > 0) {
+        float r = static_cast<float>(std::clamp(cur / dur, 0.0, 1.0));
+        float xp = x0 + (x1 - x0) * r;
+        FillBox(D2D1::RectF(x0, cy - th / 2, xp, cy + th / 2), D2D1::ColorF(0x3FB950));
+        g.brush->SetColor(D2D1::ColorF(0xFFFFFF));
+        g.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(xp, cy), 6 * g.dpi, 6 * g.dpi), g.brush.Get());
+    }
+
+    // Time + volume
+    std::wstring t = FormatTime(cur) + L" / " + FormatTime(dur) + L"    ";
+    t += g.muted ? L"음소거" : (L"볼륨 " + std::to_wstring(static_cast<int>(std::lround(g.volume * 100))) + L"%");
+    DrawLabel(t, g.fontBar.Get(), D2D1::RectF(x1 + 10 * g.dpi, top, rc.right - 12 * g.dpi, static_cast<float>(rc.bottom)),
+        D2D1::ColorF(0xDDDDDD));
+}
+
+static void DrawWelcome() {
+    RECT rc = ClientRect();
+    float w = static_cast<float>(rc.right), h = static_cast<float>(rc.bottom);
+    float top = h / 2 - 190 * g.dpi;
+    DrawLabel(L"BeetleView", g.fontTitle.Get(), D2D1::RectF(0, top, w, top + 50 * g.dpi), D2D1::ColorF(0x3FB950));
+    DrawLabel(L"이미지 · GIF · 동영상 뷰어", g.fontCenter.Get(),
+        D2D1::RectF(0, top + 50 * g.dpi, w, top + 80 * g.dpi), D2D1::ColorF(0xAAAAAA));
+    DrawLabel(kHelpText, g.fontCenter.Get(), D2D1::RectF(0, top + 90 * g.dpi, w, top + 380 * g.dpi), D2D1::ColorF(0xCCCCCC));
+}
+
+static void DrawHelpOverlay() {
+    RECT rc = ClientRect();
+    float w = static_cast<float>(rc.right), h = static_cast<float>(rc.bottom);
+    float pw = std::min(w - 20 * g.dpi, 560 * g.dpi), ph = std::min(h - 20 * g.dpi, 300 * g.dpi);
+    D2D1_RECT_F r = D2D1::RectF((w - pw) / 2, (h - ph) / 2, (w + pw) / 2, (h + ph) / 2);
+    g.brush->SetColor(D2D1::ColorF(0, 0, 0, 0.8f));
+    g.rt->FillRoundedRectangle(D2D1::RoundedRect(r, 10 * g.dpi, 10 * g.dpi), g.brush.Get());
+    DrawLabel(kHelpText, g.fontCenter.Get(), r, D2D1::ColorF(0xEEEEEE));
+}
+
+static void OnPaint() {
+    PAINTSTRUCT ps;
+    BeginPaint(g.hwnd, &ps);
+    if (SUCCEEDED(CreateDeviceResources())) {
+        g.rt->BeginDraw();
+        g.rt->SetTransform(D2D1::Matrix3x2F::Identity());
+        g.rt->Clear(g.kind == MediaKind::Video ? D2D1::ColorF(0x000000) : D2D1::ColorF(0x1B1B1B));
+        RECT rc = ClientRect();
+        D2D1_RECT_F full = D2D1::RectF(0, 0, static_cast<float>(rc.right), static_cast<float>(rc.bottom));
+
+        if (!g.errorText.empty()) {
+            DrawLabel(g.errorText, g.fontCenter.Get(), full, D2D1::ColorF(0xFF7B72));
+        } else if (g.kind == MediaKind::Image || g.kind == MediaKind::Gif) {
+            EnsureBitmap();
+            DrawImage();
+        } else if (g.kind == MediaKind::Video) {
+            if (g.videoReady && g.engine && !g.engine->HasVideo()) {
+                D2D1_RECT_F area = full;
+                area.bottom -= BarHeight();
+                DrawLabel(L"영상 트랙이 없습니다 (오디오만 재생 중)", g.fontCenter.Get(), area, D2D1::ColorF(0xAAAAAA));
+            } else if (!g.videoReady) {
+                D2D1_RECT_F area = full;
+                area.bottom -= BarHeight();
+                DrawLabel(L"불러오는 중...", g.fontCenter.Get(), area, D2D1::ColorF(0x888888));
+            }
+            DrawVideoBar();
+        } else {
+            DrawWelcome();
+        }
+        if (g.showHelp && g.kind != MediaKind::None) DrawHelpOverlay();
+
+        if (g.rt->EndDraw() == D2DERR_RECREATE_TARGET) DiscardDeviceResources();
+    }
+    EndPaint(g.hwnd, &ps);
+}
+
+// ---------------------------------------------------------------------------
+// Window procedures
+// ---------------------------------------------------------------------------
+static bool InVideoBar(int y) {
+    return g.kind == MediaKind::Video && y >= ClientRect().bottom - BarHeight();
+}
+
+static void OnKey(WPARAM vk) {
+    bool ctrl = GetKeyState(VK_CONTROL) < 0;
+    bool video = g.kind == MediaKind::Video;
+    RECT rc = ClientRect();
+    switch (vk) {
+    case 'O': if (ctrl) ShowOpenDialog(); break;
+    case VK_LEFT: if (video) SeekBy(-5); else Navigate(-1); break;
+    case VK_RIGHT: if (video) SeekBy(5); else Navigate(1); break;
+    case VK_PRIOR: case VK_BACK: Navigate(-1); break;
+    case VK_NEXT: Navigate(1); break;
+    case VK_HOME: NavigateTo(0); break;
+    case VK_END: NavigateTo(static_cast<int>(g.files.size()) - 1); break;
+    case VK_SPACE: TogglePlay(); break;
+    case VK_UP: if (video) { g.volume = std::min(1.0, g.volume + 0.05); g.muted = false; ApplyVolume(); Invalidate(); } break;
+    case VK_DOWN: if (video) { g.volume = std::max(0.0, g.volume - 0.05); ApplyVolume(); Invalidate(); } break;
+    case 'M': g.muted = !g.muted; ApplyVolume(); Invalidate(); break;
+    case 'F': case VK_F11: case VK_RETURN: ToggleFullscreen(); break;
+    case VK_ESCAPE:
+        if (g.showHelp) { g.showHelp = false; Invalidate(); }
+        else if (g.fullscreen) ToggleFullscreen();
+        break;
+    case VK_F1: case 'H': g.showHelp = !g.showHelp; Invalidate(); break;
+    case '0': case VK_NUMPAD0: FitView(); UpdateTitle(); Invalidate(); break;
+    case '1': case VK_NUMPAD1: if (g.imgW) { ActualSize(); UpdateTitle(); Invalidate(); } break;
+    case VK_OEM_PLUS: case VK_ADD: ZoomAt(1.25f, rc.right / 2.0f, rc.bottom / 2.0f); break;
+    case VK_OEM_MINUS: case VK_SUBTRACT: ZoomAt(0.8f, rc.right / 2.0f, rc.bottom / 2.0f); break;
+    case VK_OEM_COMMA: case VK_OEM_PERIOD:
+        if (g.kind == MediaKind::Gif) {
+            g.gifPaused = true;
+            KillTimer(g.hwnd, TIMER_GIF);
+            GifGoto(g.gifIndex + (vk == VK_OEM_PERIOD ? 1 : -1));
+            UpdateTitle();
+            Invalidate();
+        }
+        break;
+    default: break;
+    }
+}
+
+static LRESULT CALLBACK VideoWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+    case WM_LBUTTONUP: PostMessageW(GetParent(hwnd), WM_APP_VIDEO_CLICK, 0, 0); return 0;
+    case WM_LBUTTONDBLCLK: PostMessageW(GetParent(hwnd), WM_APP_VIDEO_DBLCLK, 0, 0); return 0;
+    default: return DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+}
+
+static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+    case WM_PAINT:
+        OnPaint();
+        return 0;
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_SIZE:
+        if (g.rt) g.rt->Resize(D2D1::SizeU(LOWORD(lParam), HIWORD(lParam)));
+        if (g.fit) FitView();
+        LayoutVideo();
+        UpdateTitle();
+        Invalidate();
+        return 0;
+    case WM_GETMINMAXINFO: {
+        auto* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
+        mmi->ptMinTrackSize = { static_cast<LONG>(360 * g.dpi), static_cast<LONG>(260 * g.dpi) };
+        return 0;
+    }
+    case WM_DPICHANGED: {
+        g.dpi = HIWORD(wParam) / 96.0f;
+        CreateFonts();
+        auto* r = reinterpret_cast<RECT*>(lParam);
+        SetWindowPos(hwnd, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
+        return 0;
+    }
+    case WM_KEYDOWN:
+    case WM_SYSKEYDOWN:
+        if (msg == WM_SYSKEYDOWN && wParam != VK_RETURN) break;
+        if (msg == WM_SYSKEYDOWN && wParam == VK_RETURN) { ToggleFullscreen(); return 0; }  // Alt+Enter
+        OnKey(wParam);
+        return 0;
+    case WM_MOUSEWHEEL: {
+        int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+        if (g.kind == MediaKind::Video) {
+            g.volume = std::clamp(g.volume + (delta > 0 ? 0.05 : -0.05), 0.0, 1.0);
+            g.muted = false;
+            ApplyVolume();
+            Invalidate();
+        } else if (g.kind == MediaKind::Image || g.kind == MediaKind::Gif) {
+            POINT pt{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+            ScreenToClient(hwnd, &pt);
+            ZoomAt(delta > 0 ? 1.25f : 0.8f, static_cast<float>(pt.x), static_cast<float>(pt.y));
+        }
+        return 0;
+    }
+    case WM_LBUTTONDOWN: {
+        int x = GET_X_LPARAM(lParam), y = GET_Y_LPARAM(lParam);
+        SetFocus(hwnd);
+        if (InVideoBar(y)) {
+            if (x < BarHeight()) {
+                TogglePlay();
+            } else {
+                g.seeking = true;
+                SetCapture(hwnd);
+                SeekToX(x);
+            }
+        } else if (g.kind == MediaKind::Image || g.kind == MediaKind::Gif) {
+            g.dragging = true;
+            g.dragStart = { x, y };
+            g.dragOffX = g.offX;
+            g.dragOffY = g.offY;
+            SetCapture(hwnd);
+        }
+        return 0;
+    }
+    case WM_MOUSEMOVE:
+        if (g.seeking) {
+            SeekToX(GET_X_LPARAM(lParam));
+        } else if (g.dragging) {
+            g.offX = g.dragOffX + (GET_X_LPARAM(lParam) - g.dragStart.x);
+            g.offY = g.dragOffY + (GET_Y_LPARAM(lParam) - g.dragStart.y);
+            g.fit = false;
+            Invalidate();
+        }
+        return 0;
+    case WM_LBUTTONUP:
+    case WM_CAPTURECHANGED:
+        if (g.seeking || g.dragging) {
+            g.seeking = g.dragging = false;
+            if (msg == WM_LBUTTONUP) ReleaseCapture();
+        }
+        return 0;
+    case WM_LBUTTONDBLCLK:
+        if (!InVideoBar(GET_Y_LPARAM(lParam))) ToggleFullscreen();
+        return 0;
+    case WM_APP_VIDEO_CLICK:
+        TogglePlay();
+        return 0;
+    case WM_APP_VIDEO_DBLCLK:
+        ToggleFullscreen();
+        return 0;
+    case WM_DROPFILES: {
+        HDROP drop = reinterpret_cast<HDROP>(wParam);
+        UINT len = DragQueryFileW(drop, 0, nullptr, 0);
+        if (len) {
+            std::wstring p(len + 1, L'\0');
+            DragQueryFileW(drop, 0, p.data(), len + 1);
+            p.resize(len);
+            OpenPath(p);
+        }
+        DragFinish(drop);
+        SetForegroundWindow(hwnd);
+        return 0;
+    }
+    case WM_TIMER:
+        if (wParam == TIMER_GIF) {
+            KillTimer(hwnd, TIMER_GIF);
+            if (g.kind == MediaKind::Gif && !g.gifPaused) {
+                GifGoto(g.gifIndex + 1);
+                GifScheduleNext();
+                Invalidate();
+            }
+        } else if (wParam == TIMER_VIDEO_UI) {
+            RECT rc = ClientRect();
+            RECT bar{ 0, rc.bottom - static_cast<LONG>(BarHeight()), rc.right, rc.bottom };
+            InvalidateRect(hwnd, &bar, FALSE);
+        }
+        return 0;
+    case WM_APP_MEDIA:
+        if (lParam != g.engineGen || !g.engine) return 0;
+        switch (wParam) {
+        case MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA:
+            g.videoReady = true;
+            g.engine->GetNativeVideoSize(&g.vidW, &g.vidH);
+            LayoutVideo();
+            Invalidate();
+            break;
+        case MF_MEDIA_ENGINE_EVENT_ERROR: {
+            std::wstring name = (g.fileIndex >= 0) ? fs::path(g.files[g.fileIndex]).filename().wstring() : L"";
+            ShowWindow(g.videoWnd, SW_HIDE);
+            wchar_t code[64] = L"";
+            ComPtr<IMFMediaError> err;
+            if (SUCCEEDED(g.engine->GetError(&err)) && err)
+                swprintf_s(code, L" [code %u, 0x%08X]", err->GetErrorCode(), static_cast<unsigned>(err->GetExtendedErrorCode()));
+            g.errorText = L"동영상을 재생할 수 없습니다 (지원하지 않는 형식/코덱일 수 있습니다)" + std::wstring(code) + L"\n" + name;
+            Invalidate();
+            break;
+        }
+        default:
+            Invalidate();
+            break;
+        }
+        return 0;
+    case WM_DESTROY:
+        CloseMedia();
+        PostQuitMessage(0);
+        return 0;
+    default:
+        break;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+// ---------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------
+int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return 1;
+    MFStartup(MF_VERSION);
+
+    D2D1_FACTORY_OPTIONS opts{};
+    if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory1), &opts,
+            reinterpret_cast<void**>(g.d2d.GetAddressOf()))) ||
+        FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+            reinterpret_cast<IUnknown**>(g.dwrite.GetAddressOf()))) ||
+        FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&g.wic)))) {
+        MessageBoxW(nullptr, L"그래픽 구성 요소를 초기화할 수 없습니다.", kAppName, MB_ICONERROR);
+        return 1;
+    }
+
+    WNDCLASSEXW wc{ sizeof(wc) };
+    wc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
+    wc.lpfnWndProc = MainWndProc;
+    wc.hInstance = hInst;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hIcon = LoadIconW(hInst, MAKEINTRESOURCEW(1));
+    if (!wc.hIcon) wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    wc.lpszClassName = kMainClass;
+    RegisterClassExW(&wc);
+
+    WNDCLASSEXW vc{ sizeof(vc) };
+    vc.style = CS_DBLCLKS;
+    vc.lpfnWndProc = VideoWndProc;
+    vc.hInstance = hInst;
+    vc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    vc.hbrBackground = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
+    vc.lpszClassName = kVideoClass;
+    RegisterClassExW(&vc);
+
+    g.dpi = GetDpiForSystem() / 96.0f;
+    g.hwnd = CreateWindowExW(WS_EX_ACCEPTFILES, kMainClass, kAppName, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+        CW_USEDEFAULT, CW_USEDEFAULT, static_cast<int>(1100 * g.dpi), static_cast<int>(750 * g.dpi),
+        nullptr, nullptr, hInst, nullptr);
+    if (!g.hwnd) return 1;
+    g.dpi = GetDpiForWindow(g.hwnd) / 96.0f;
+    CreateFonts();
+
+    g.videoWnd = CreateWindowExW(0, kVideoClass, nullptr, WS_CHILD | WS_CLIPSIBLINGS, 0, 0, 1, 1,
+        g.hwnd, nullptr, hInst, nullptr);
+
+    ShowWindow(g.hwnd, nShow);
+    UpdateWindow(g.hwnd);
+
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (argv) {
+        if (argc > 1 && argv[1][0] != L'\0') OpenPath(argv[1]);
+        LocalFree(argv);
+    }
+
+    MSG m;
+    while (GetMessageW(&m, nullptr, 0, 0)) {
+        TranslateMessage(&m);
+        DispatchMessageW(&m);
+    }
+
+    g = App{};  // release COM objects before shutdown
+    MFShutdown();
+    CoUninitialize();
+    return 0;
+}

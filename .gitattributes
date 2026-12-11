@@ -1,0 +1,4 @@
+* text=auto
+*.bat text eol=crlf
+*.cpp text eol=crlf
+*.h text eol=crlf
