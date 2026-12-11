@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  BeetleView MSI (WiX Toolset v5).
+  - Installs BeetleView.exe to Program Files\BeetleView (per machine)
+  - Start menu shortcut "BeetleView (비틀뷰)" so Windows search finds it by either name
+  - Newer versions upgrade in place (MajorUpgrade); UpgradeCode must never change.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="BeetleView (비틀뷰)"
+           Manufacturer="BeetleView"
+           Version="$(var.Version)"
+           UpgradeCode="111E5035-6D7C-40EE-AFFF-FAD1B0882F4B"
+           Language="1042"
+           Codepage="949"
+           Scope="perMachine">
+    <SummaryInformation Description="BeetleView - 이미지 · GIF · 동영상 뷰어와 화면 캡처 · 녹화" />
+
+    <MajorUpgrade DowngradeErrorMessage="더 새로운 버전의 BeetleView가 이미 설치되어 있습니다." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="AppIcon.ico" SourceFile="$(var.IconPath)" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/jileeun/beetleview" />
+    <Property Id="ARPCONTACT" Value="https://github.com/jileeun/beetleview/issues" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="BeetleView" />
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+
+    <Feature Id="Main" Title="BeetleView">
+      <Component Id="BeetleViewExe" Directory="INSTALLFOLDER">
+        <File Id="BeetleViewExe" Source="$(var.ExePath)" KeyPath="yes" />
+      </Component>
+      <!-- Start menu shortcut: own component with an HKCU key path (ICE43/ICE57). -->
+      <Component Id="StartMenuShortcut" Directory="ProgramMenuFolder">
+        <Shortcut Id="StartMenuShortcut"
+                  Name="BeetleView (비틀뷰)"
+                  Description="이미지 · GIF · 동영상 뷰어와 화면 캡처 · 녹화"
+                  Target="[INSTALLFOLDER]BeetleView.exe"
+                  WorkingDirectory="INSTALLFOLDER"
+                  Icon="AppIcon.ico" />
+        <RegistryValue Root="HKCU" Key="Software\BeetleView\Installer" Name="StartMenuShortcut" Type="integer" Value="1"
+                       KeyPath="yes" />
+      </Component>
+    </Feature>
+  </Package>
+</Wix>

@@ -1,0 +1,10 @@
+<Project Sdk="WixToolset.Sdk/5.0.2">
+  <!-- Builds build\installer\BeetleView-<version>.msi. Use installer\build-msi.bat (it builds the exe first). -->
+  <PropertyGroup>
+    <ProductVersion Condition="'$(ProductVersion)' == ''">0.0.0</ProductVersion>
+    <OutputName>BeetleView-$(ProductVersion)</OutputName>
+    <InstallerPlatform>x64</InstallerPlatform>
+    <OutputPath>..\build\installer\</OutputPath>
+    <DefineConstants>Version=$(ProductVersion);ExePath=..\build\BeetleView.exe;IconPath=..\assets\beetleview.ico</DefineConstants>
+  </PropertyGroup>
+</Project>

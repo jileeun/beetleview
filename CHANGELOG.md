@@ -2,6 +2,14 @@
 
 버전 규칙: `주.부.수` — 새 기능은 부 버전, 수정·작은 변경은 수 버전을 올립니다.
 
+## [0.6.0] - 2026-12-12
+
+### 추가
+- MSI 설치 파일 (`installer\build-msi.bat` → `build\installer\BeetleView-<버전>.msi`, WiX Toolset 5)
+  - `Program Files\BeetleView`에 설치, 시작 메뉴 "BeetleView (비틀뷰)" 바로 가기 (Windows 검색으로 실행)
+  - 앱 목록에 아이콘과 함께 등록, 새 버전은 자동 업그레이드, 다운그레이드 차단
+- 설치 프로그램이 업그레이드·제거 중 실행 중인 BeetleView를 닫으면 녹화를 마무리하고 종료, 업그레이드 후 트레이로 다시 시작
+
 ## [0.5.0] - 2026-12-12
 
 ### 추가

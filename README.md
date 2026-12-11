@@ -2,9 +2,18 @@
 
 <img src="assets/beetleview.png" width="96" alt="BeetleView 아이콘">
 
-**현재 버전: 0.5.0** · 변경 내역은 [CHANGELOG.md](CHANGELOG.md)
+**현재 버전: 0.6.0** · 변경 내역은 [CHANGELOG.md](CHANGELOG.md)
 
 Windows용 가벼운 미디어 뷰어 + 화면 캡처 도구입니다. C++로 작성했고, 외부 라이브러리 없이 Windows 기본 API(Win32, Direct2D, WIC, Media Foundation)만 사용합니다.
+
+## 설치
+
+`BeetleView-<버전>.msi`를 실행하면 설치됩니다(관리자 권한 확인 창이 한 번 뜹니다).
+
+- 설치 위치: `C:\Program Files\BeetleView`
+- 시작 메뉴에 **BeetleView (비틀뷰)** 바로 가기 → Windows 검색에서 `beetle` 또는 `비틀`로 찾을 수 있습니다
+- 새 버전 MSI를 실행하면 기존 버전을 자동으로 업그레이드합니다 (트레이에서 실행 중이면 닫았다가 다시 시작)
+- 제거: 설정 → 앱 → 설치된 앱 → BeetleView (비틀뷰) → 제거
 
 ## 지금 되는 기능
 
@@ -88,6 +97,12 @@ Visual Studio 2022의 **"C++를 사용한 데스크톱 개발"** 워크로드가
 .\build.bat debug    # 디버그 빌드
 ```
 
+설치 파일(MSI) 만들기 — .NET SDK가 필요합니다(WiX Toolset 5는 빌드할 때 NuGet에서 자동으로 받습니다):
+
+```powershell
+.\installer\build-msi.bat   # → build\installer\BeetleView-<버전>.msi
+```
+
 CMake를 쓸 경우:
 
 ```powershell
@@ -118,5 +133,6 @@ src/version.h     버전 번호 (기능/변경마다 올림)
 src/beetleview.rc exe 버전 정보 리소스
 assets/           앱 아이콘 (make_icon.py로 생성 → beetleview.ico, beetleview.png)
 build.bat         MSVC 빌드 스크립트
+installer/        MSI 설치 파일 (WiX: Package.wxs, BeetleView.Installer.wixproj, build-msi.bat)
 CMakeLists.txt    CMake 빌드 설정
 ```
