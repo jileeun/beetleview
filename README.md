@@ -2,16 +2,19 @@
 
 <img src="assets/beetleview.png" width="96" alt="BeetleView 아이콘">
 
-**현재 버전: 0.6.0** · 변경 내역은 [CHANGELOG.md](CHANGELOG.md)
+**현재 버전: 0.6.1** · 변경 내역은 [CHANGELOG.md](CHANGELOG.md)
 
 Windows용 가벼운 미디어 뷰어 + 화면 캡처 도구입니다. C++로 작성했고, 외부 라이브러리 없이 Windows 기본 API(Win32, Direct2D, WIC, Media Foundation)만 사용합니다.
 
 ## 설치
 
-`BeetleView-<버전>.msi`를 실행하면 설치됩니다(관리자 권한 확인 창이 한 번 뜹니다).
+`BeetleView-<버전>.msi`를 실행하고 설치 화면의 안내를 따르면 됩니다(관리자 권한 확인 창이 한 번 뜹니다).
+마지막 화면에서 **BeetleView 실행**을 체크한 채 마치면 바로 실행됩니다.
 
 - 설치 위치: `C:\Program Files\BeetleView`
 - 시작 메뉴에 **BeetleView (비틀뷰)** 바로 가기 → Windows 검색에서 `beetle` 또는 `비틀`로 찾을 수 있습니다
+- 바탕 화면에도 **BeetleView (비틀뷰)** 바로 가기가 생깁니다 (지우면 업그레이드해도 다시 만들지 않습니다)
+- 이미 설치된 상태에서 같은 MSI를 다시 실행하면 복구/제거 화면이 나옵니다
 - 새 버전 MSI를 실행하면 기존 버전을 자동으로 업그레이드합니다 (트레이에서 실행 중이면 닫았다가 다시 시작)
 - 제거: 설정 → 앱 → 설치된 앱 → BeetleView (비틀뷰) → 제거
 

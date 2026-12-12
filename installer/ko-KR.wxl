@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Setup wizard texts. Ids other than the first two override the stock WixUI strings. -->
+<WixLocalization Culture="ko-KR" Codepage="949" xmlns="http://wixtoolset.org/schemas/v4/wxl">
+  <String Id="InstallFinished" Value="설치가 완료되었습니다. 시작 메뉴나 바탕 화면의 BeetleView (비틀뷰) 바로 가기로 언제든지 실행할 수 있습니다." />
+  <String Id="LaunchBeetleView" Value="BeetleView 실행" />
+  <String Id="MaintenanceWelcomeDlgTitle" Value="{\WixUI_Font_Bigger}BeetleView가 이미 설치되어 있습니다" />
+  <String Id="MaintenanceWelcomeDlgDescription" Value="[ProductName] [ProductVersion] 버전이 이미 설치되어 있으므로 다시 설치할 필요가 없습니다. 시작 메뉴나 바탕 화면에서 실행하세요. 복구하거나 제거하려면 '다음'을 클릭하고, 그대로 두려면 '취소'를 클릭하세요." />
+  <String Id="ExitDialogTitle" Value="{\WixUI_Font_Bigger}BeetleView 설치 마법사를 마쳤습니다" />
+  <!-- Also shown after "Cancel" on the "already installed" page, so do not say that an installation was interrupted. -->
+  <String Id="CancelDlgText" Value="설치 마법사를 끝내시겠습니까?" />
+  <String Id="UserExitTitle" Value="{\WixUI_Font_Bigger}변경하지 않고 마칩니다" />
+  <String Id="UserExitDescription1" Value="컴퓨터에서 변경된 내용이 없습니다. 설치, 복구, 제거가 필요하면 설치 파일을 다시 실행하세요." />
+</WixLocalization>
