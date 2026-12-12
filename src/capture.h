@@ -20,11 +20,6 @@ enum class Mode {
 // What to do with an area picked in Region mode (Options::chooseAction).
 enum class Action { Image, Video, Gif };
 
-struct Choice {
-    Action action = Action::Image;
-    RECT area{};                  // screen coordinates (set for Video / Gif)
-};
-
 struct Options {
     bool includeCursor = false;
     int fixedW = 640;
@@ -32,6 +27,7 @@ struct Options {
     HWND activeWindow = nullptr;  // ActiveWindow mode: window to capture (null = current foreground)
     bool chooseAction = false;    // Region mode: adjust the area first, then pick image / video / GIF
     bool allowRecording = true;   // enables the video / GIF choices
+    bool editInPlace = false;     // chooseAction + image: the caller edits it on the screen (see Choice)
     bool forRecording = false;    // overlay hint text talks about recording instead of capturing
 };
 
@@ -40,6 +36,14 @@ struct Image {
     int width = 0;
     int height = 0;
     std::vector<uint32_t> pixels;
+};
+
+struct Choice {
+    Action action = Action::Image;
+    RECT area{};                  // screen coordinates
+    // Only for an image with Options::editInPlace:
+    Image backdrop;               // the darkened screen around the area (whole virtual screen)
+    HWND overlay = nullptr;       // still covers the screen, so it doesn't flash: destroy it once covered
 };
 
 // What was captured, so "repeat last capture" can redo it without user interaction.
