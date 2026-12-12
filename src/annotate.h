@@ -50,6 +50,9 @@ public:
     void SetImage(IWICBitmap* image, POINT origin) { cur_.image = image; cur_.origin = origin; }
     IWICBitmap* Image() const { return cur_.image.Get(); }
     POINT Origin() const { return cur_.origin; }
+    // Highest number marker that became part of the image, so that counting goes on after it.
+    void SetLastNumber(int n) { cur_.lastNumber = n; }
+    int LastNumber() const { return cur_.lastNumber; }
     bool CanUndo() const { return !undo_.empty(); }
     bool CanRedo() const { return !redo_.empty(); }
     void Undo();
@@ -61,6 +64,7 @@ private:
         Microsoft::WRL::ComPtr<IWICBitmap> image;
         POINT origin{};
         bool viewOnly = false;
+        int lastNumber = 0;
         unsigned rev = 0;  // identifies the content, so undoing back to the saved state is not "dirty"
     };
     State cur_;

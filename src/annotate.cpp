@@ -154,6 +154,7 @@ void Doc::MarkSaved() {
 }
 
 std::vector<Item>& Doc::Continue() {
+    redo_.clear();
     cur_.rev = nextRev_++;
     return cur_.items;
 }
@@ -162,6 +163,7 @@ void Doc::CancelChange() {
     if (undo_.empty()) return;
     cur_ = std::move(undo_.back());
     undo_.pop_back();
+    redo_.clear();
 }
 
 void Doc::Undo() {

@@ -2103,7 +2103,8 @@ static void SaveAsDialog() {
     }
     std::wstring path;
     if (!SaveWithDialog(src.Get(), path)) return;
-    g.doc.MarkSaved();
+    g.doc.MarkSaved();  // the next turn is a step of its own
+    g.turnRev = 0;
     if (g.unsaved) {
         g.unsaved = false;  // it is on disk now: a normal file, whose annotations can still be changed
         BuildFileList(path);
@@ -2350,6 +2351,8 @@ static D2D1_POINT_2F ToImage(int x, int y, bool clamp) {
     return p;
 }
 
+static int NextNumber() { return std::max(annotate::NextNumber(g.doc.Items()), g.doc.LastNumber() + 1); }
+
 // Size in image pixels. Photos shown scaled down get proportionally bigger strokes, so they look the same on screen.
 static float EditSizeFor(Tool t) {
     if (t == Tool::Mosaic) {  // not by zoom: a bigger size must always hide more than a smaller one chosen earlier
@@ -2576,19 +2579,39 @@ static bool ApplyCrop() {
     return true;
 }
 
+// After turning or undoing a change of the whole image: leaves no more empty space than needed.
+static void KeepInView() {
+    if (g.inplace.on || g.fit) return;
+    const RECT rc = ClientRect();
+    const float top = EditBarHeight(), vw = static_cast<float>(rc.right);
+    const float vh = std::max(1.0f, rc.bottom - top - (HasMediaBar() ? BarHeight() : 0.0f));
+    const float w = vw - g.imgW * g.scale, h = vh - g.imgH * g.scale;  // room left; < 0: bigger than the view
+    g.offX = std::clamp(g.offX, std::min(w, 0.0f), std::max(w, 0.0f));
+    g.offY = std::clamp(g.offY, top + std::min(h, 0.0f), top + std::max(h, 0.0f));
+}
+
+// Puts what was in the middle of the view (`before`, in the picture of w x h before turning) there again.
+static void CenterTurned(D2D1_POINT_2F before, float w, float h, int dir) {
+    if (g.fit) return FitView();
+    const D2D1_MATRIX_3X2_F m = TurnMatrix(dir, w, h);
+    const D2D1_POINT_2F p{ before.x * m._11 + before.y * m._21 + m._31, before.x * m._12 + before.y * m._22 + m._32 };
+    g.offX = ClientRect().right / 2.0f - p.x * g.scale;
+    g.offY = ViewCenterY() - p.y * g.scale;
+    KeepInView();
+}
+
 // Turns what is on screen by 90 degrees, `dir` = 1 clockwise or -1.
 static void Turn(int dir) {
     if (!CanTurn() || g.editDrag != EditDrag::None) return;
+    const float oldW = static_cast<float>(g.imgW), oldH = static_cast<float>(g.imgH);
+    const D2D1_POINT_2F middle = ToImage(ClientRect().right / 2, static_cast<int>(ViewCenterY()), true);
     if (g.kind != MediaKind::Image) {
         g.turns = (g.turns + dir) & 3;
         if (g.kind == MediaKind::Video) {
             LayoutVideo();
         } else {
-            const float cx = g.offX + g.imgW * g.scale / 2, cy = g.offY + g.imgH * g.scale / 2;
             std::swap(g.imgW, g.imgH);
-            g.offX = cx - g.imgW * g.scale / 2;
-            g.offY = cy - g.imgH * g.scale / 2;
-            if (g.fit) FitView();
+            CenterTurned(middle, oldW, oldH, dir);
         }
         UpdateTitle();
         Invalidate();
@@ -2611,7 +2634,9 @@ static void Turn(int dir) {
         const bool viewOnly = !g.doc.Dirty();
         if (!g.original) g.original = g.image;
         const int dx = (static_cast<int>(g.imgW) - static_cast<int>(g.imgH)) / 2;  // around the centre
+        const int last = NextNumber() - 1;
         (more ? g.doc.Continue() : g.doc.Change()).clear();
+        g.doc.SetLastNumber(last);
         g.doc.SetImage(bmp.Get(), { g.origin.x + dx, g.origin.y - dx });
         if (viewOnly) g.doc.SetViewOnly();
         g.imageTurns = total;
@@ -2619,6 +2644,7 @@ static void Turn(int dir) {
     }
     g.selItem = -1;
     SyncDocImage();
+    CenterTurned(middle, oldW, oldH, dir);
     EditChanged();
 }
 
@@ -2791,7 +2817,8 @@ static void SaveEdits() {
         ShowToast(L"저장하지 못했습니다: " + path);
         return;
     }
-    g.doc.MarkSaved();
+    g.doc.MarkSaved();  // the next turn is a step of its own
+    g.turnRev = 0;
     g.fileRev = g.doc.Rev();
     UpdateTitle();
     ShowToast(L"저장했습니다: " + path);
@@ -2810,7 +2837,9 @@ static void EditUndo(bool redo) {
     if (redo) g.doc.Redo();
     else g.doc.Undo();
     g.selItem = -1;
+    const IWICBitmap* before = g.image.Get();
     SyncDocImage();
+    if (g.image.Get() != before) KeepInView();
     EditChanged();
 }
 
@@ -2953,7 +2982,7 @@ static bool EditDown(int x, int y, bool dbl) {
         it.pts = { p };
         it.color = kEditColors[g.set.editColor];
         it.size = EditSizeFor(Tool::Number);
-        it.number = annotate::NextNumber(items);
+        it.number = NextNumber();
         g.doc.Change().push_back(it);
         EditChanged();
         return true;
@@ -3292,7 +3321,8 @@ static bool ResolveUnsaved() {
         }
     }
     g.unsaved = false;
-    g.doc.MarkSaved();
+    g.doc.MarkSaved();  // the next turn is a step of its own
+    g.turnRev = 0;
     return true;
 }
 
@@ -3310,7 +3340,8 @@ static bool SaveUnsavedQuietly() {
         ComPtr<IWICBitmap> bmp;
         if (SUCCEEDED(ImageToSave(bmp)) && save(bmp.Get())) {
             g.unsaved = false;
-            g.doc.MarkSaved();
+            g.doc.MarkSaved();  // the next turn is a step of its own
+            g.turnRev = 0;
         }
     }
     if (g.pendingCapture && save(g.pendingCapture.Get())) g.pendingCapture.Reset();
