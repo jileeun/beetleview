@@ -32,8 +32,11 @@ class Doc {
 public:
     const std::vector<Item>& Items() const { return cur_.items; }
     bool Empty() const { return cur_.items.empty(); }
-    bool Dirty() const { return cur_.rev != savedRev_; }
-    void MarkSaved() { savedRev_ = cur_.rev; }
+    // A change made only to look at the image differently (turning it) is worth saving, but not worth asking about.
+    void SetViewOnly() { cur_.viewOnly = true; }
+    bool ViewOnly() const { return cur_.viewOnly; }
+    bool Dirty() const { return cur_.rev != savedRev_ && !cur_.viewOnly; }
+    void MarkSaved();
     unsigned Rev() const { return cur_.rev; }  // identifies the content; 0 = untouched
     void Clear();
 
@@ -47,6 +50,9 @@ public:
     void SetImage(IWICBitmap* image, POINT origin) { cur_.image = image; cur_.origin = origin; }
     IWICBitmap* Image() const { return cur_.image.Get(); }
     POINT Origin() const { return cur_.origin; }
+    // Highest number marker that became part of the image, so that counting goes on after it.
+    void SetLastNumber(int n) { cur_.lastNumber = n; }
+    int LastNumber() const { return cur_.lastNumber; }
     bool CanUndo() const { return !undo_.empty(); }
     bool CanRedo() const { return !redo_.empty(); }
     void Undo();
@@ -57,6 +63,8 @@ private:
         std::vector<Item> items;
         Microsoft::WRL::ComPtr<IWICBitmap> image;
         POINT origin{};
+        bool viewOnly = false;
+        int lastNumber = 0;
         unsigned rev = 0;  // identifies the content, so undoing back to the saved state is not "dirty"
     };
     State cur_;

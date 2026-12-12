@@ -18,4 +18,4 @@ if(MSVC)
 endif()
 
 target_link_libraries(BeetleView PRIVATE
-    d2d1 dwrite windowscodecs mfplat mfreadwrite mfuuid winmm shlwapi ole32 oleaut32 shell32 user32 gdi32 dwmapi shcore imm32 advapi32)
+    d2d1 dwrite windowscodecs mfplat mfreadwrite mfuuid winmm shlwapi ole32 oleaut32 shell32 user32 gdi32 dwmapi dcomp shcore imm32 advapi32)
