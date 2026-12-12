@@ -99,6 +99,7 @@ enum : UINT {
     ID_REC_FULL, ID_REC_REGION, ID_REC_WINDOW, ID_REC_FIXED, ID_REC_STOP, ID_REC_PAUSE,
     ID_REC_MP4, ID_REC_GIF, ID_REC_CURSOR, ID_REC_CLICKS, ID_REC_COUNTDOWN, ID_REC_OPEN_FOLDER, ID_REC_CHANGE_FOLDER,
     ID_TRAY_SHOW, ID_EXIT, ID_OPT_TRAY_CLOSE, ID_OPT_AUTOSTART,
+    ID_DEFAULT_APP, ID_UNREGISTER_TYPES,
     ID_EDIT, ID_OPT_EDIT, ID_SAVE_EDITS, ID_REVEAL,
     ID_DELAY_BASE = 200,   // + index into kDelays
     ID_FIXED_BASE = 220,   // + index into kFixedSizes
@@ -317,15 +318,16 @@ static std::wstring ToLower(std::wstring s) {
     return s;
 }
 
+static const wchar_t* const kImageExts[] = { L".jpg", L".jpeg", L".jpe", L".jfif", L".png", L".bmp", L".dib",
+        L".tif", L".tiff", L".ico", L".webp", L".heic", L".heif", L".avif", L".jxr", L".wdp", L".dds" };
+static const wchar_t* const kVideoExts[] = { L".mp4", L".m4v", L".mov", L".wmv", L".avi", L".mkv", L".webm",
+        L".mpg", L".mpeg", L".ts", L".m2ts", L".mts", L".3gp", L".3g2", L".asf" };
+
 static MediaKind KindFromPath(const std::wstring& path) {
     std::wstring ext = ToLower(fs::path(path).extension().wstring());
-    static const wchar_t* images[] = { L".jpg", L".jpeg", L".jpe", L".jfif", L".png", L".bmp", L".dib",
-        L".tif", L".tiff", L".ico", L".webp", L".heic", L".heif", L".avif", L".jxr", L".wdp", L".dds" };
-    static const wchar_t* videos[] = { L".mp4", L".m4v", L".mov", L".wmv", L".avi", L".mkv", L".webm",
-        L".mpg", L".mpeg", L".ts", L".m2ts", L".mts", L".3gp", L".3g2", L".asf" };
     if (ext == L".gif") return MediaKind::Gif;
-    for (auto e : images) if (ext == e) return MediaKind::Image;
-    for (auto e : videos) if (ext == e) return MediaKind::Video;
+    for (auto e : kImageExts) if (ext == e) return MediaKind::Image;
+    for (auto e : kVideoExts) if (ext == e) return MediaKind::Video;
     return MediaKind::None;
 }
 
@@ -381,6 +383,7 @@ static bool HasMediaBar() {
 
 static float EditBarHeight();  // 0 unless editing
 static void EndTextEdit(bool keep);
+static void ShowToast(const std::wstring& text);
 static void InPlaceSave();
 static void InPlaceCopy();
 static void InPlaceCancel();
@@ -1530,13 +1533,126 @@ static bool IsTrayStart(const wchar_t* arg) {
     return _wcsicmp(arg, kTrayArg) == 0 || _wcsicmp(arg, kRestartArg) == 0;
 }
 
+// ---------------------------------------------------------------------------
+// File types: offers BeetleView in "open with" and in Windows' default app settings. All per user (HKCU).
+// Windows only lets the user choose the default app, so the menu command opens the right settings page.
+// ---------------------------------------------------------------------------
+static const std::wstring kClassesKey = L"Software\\Classes\\";
+static const std::wstring kCapabilitiesKey = std::wstring(kRegKey) + L"\\Capabilities";
+static const wchar_t* kRegisteredAppsKey = L"Software\\RegisteredApplications";
+
+struct FileType {
+    const wchar_t* ext;
+    std::wstring progId;
+};
+
+static std::wstring ProgId(MediaKind kind) {
+    return std::wstring(kAppName) + (kind == MediaKind::Gif ? L".Gif" : kind == MediaKind::Video ? L".Video" : L".Image");
+}
+
+static std::vector<FileType> FileTypes() {
+    std::vector<FileType> list;
+    for (auto e : kImageExts) list.push_back({ e, ProgId(MediaKind::Image) });
+    list.push_back({ L".gif", ProgId(MediaKind::Gif) });
+    for (auto e : kVideoExts) list.push_back({ e, ProgId(MediaKind::Video) });
+    return list;
+}
+
+static std::wstring OpenCommand() { return L"\"" + ExePath() + L"\" \"%1\""; }
+static std::wstring AppClassKey() { return kClassesKey + L"Applications\\" + fs::path(ExePath()).filename().wstring(); }
+
+// Command of our image type, empty if the types are not registered.
+static std::wstring RegisteredCommand() {
+    wchar_t cmd[2048];
+    DWORD size = sizeof(cmd);
+    const std::wstring key = kClassesKey + ProgId(MediaKind::Image) + L"\\shell\\open\\command";
+    return RegGetValueW(HKEY_CURRENT_USER, key.c_str(), nullptr, RRF_RT_REG_SZ, nullptr, cmd, &size) == ERROR_SUCCESS ? cmd : L"";
+}
+
+static bool RegisterFileTypes() {
+    bool ok = true;
+    const auto set = [&ok](const std::wstring& key, const wchar_t* name, const std::wstring& value) {
+        ok &= RegSetKeyValueW(HKEY_CURRENT_USER, key.c_str(), name, REG_SZ, value.c_str(),
+                  static_cast<DWORD>((value.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS;
+    };
+    const std::wstring icon = L"\"" + ExePath() + L"\",0", app = AppClassKey();
+    const struct { MediaKind kind; const wchar_t* name; } kinds[] = {
+        { MediaKind::Image, L"이미지" }, { MediaKind::Gif, L"GIF 애니메이션" }, { MediaKind::Video, L"동영상" } };
+    for (const auto& k : kinds) {
+        const std::wstring key = kClassesKey + ProgId(k.kind);
+        set(key, nullptr, k.name);
+        set(key + L"\\DefaultIcon", nullptr, icon);
+        set(key + L"\\shell\\open\\command", nullptr, OpenCommand());
+    }
+    set(app, L"FriendlyAppName", kAppName);
+    set(app + L"\\shell\\open\\command", nullptr, OpenCommand());
+    set(kCapabilitiesKey, L"ApplicationName", kAppName);
+    set(kCapabilitiesKey, L"ApplicationDescription", L"이미지 · GIF · 동영상 뷰어와 화면 캡처");
+    set(kCapabilitiesKey, L"ApplicationIcon", icon);
+    for (const auto& t : FileTypes()) {
+        set(kClassesKey + t.ext + L"\\OpenWithProgids", t.progId.c_str(), L"");
+        set(app + L"\\SupportedTypes", t.ext, L"");
+        set(kCapabilitiesKey + L"\\FileAssociations", t.ext, t.progId);
+    }
+    set(kRegisteredAppsKey, kAppName, kCapabilitiesKey);
+    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+    return ok;
+}
+
+static void UnregisterFileTypes() {
+    DeleteRegValue(kRegisteredAppsKey, kAppName);
+    for (const auto& t : FileTypes()) DeleteRegValue((kClassesKey + t.ext + L"\\OpenWithProgids").c_str(), t.progId.c_str());
+    for (MediaKind k : { MediaKind::Image, MediaKind::Gif, MediaKind::Video })
+        RegDeleteTreeW(HKEY_CURRENT_USER, (kClassesKey + ProgId(k)).c_str());
+    RegDeleteTreeW(HKEY_CURRENT_USER, AppClassKey().c_str());
+    RegDeleteTreeW(HKEY_CURRENT_USER, kCapabilitiesKey.c_str());
+    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+}
+
+// How many of our file types open with BeetleView now.
+static int DefaultTypeCount() {
+    int n = 0;
+    for (const auto& t : FileTypes()) {
+        wchar_t id[256];
+        DWORD len = ARRAYSIZE(id);
+        if (SUCCEEDED(AssocQueryStringW(ASSOCF_NOTRUNCATE, ASSOCSTR_PROGID, t.ext, nullptr, id, &len)) && t.progId == id) ++n;
+    }
+    return n;
+}
+
+static void ChooseDefaultApp() {
+    if (!RegisterFileTypes()) {
+        ShowToast(L"파일 형식을 등록하지 못했습니다. 회사 정책이나 보안 프로그램이 막고 있을 수 있습니다.");
+        return;
+    }
+    const std::wstring text = L"BeetleView를 이미지 · GIF · 동영상을 여는 앱으로 등록했습니다.\n"
+        L"기본 앱은 Windows 설정에서 직접 골라야 합니다. [확인]을 누르면 설정 화면이 열립니다.\n\n"
+        L"1. 'BeetleView' 화면이 바로 열리지 않으면 앱 목록에서 BeetleView를 누릅니다.\n"
+        L"2. .jpg, .png, .gif, .mp4처럼 자주 여는 형식을 하나씩 눌러 BeetleView를 고릅니다.\n\n"
+        L"지금 BeetleView로 열리는 형식: " + std::to_wstring(DefaultTypeCount()) + L" / " + std::to_wstring(FileTypes().size()) + L"개";
+    {
+        ModalScope modal;
+        if (MessageBoxW(g.hwnd, text.c_str(), L"BeetleView를 기본 앱으로 설정", MB_OKCANCEL | MB_ICONINFORMATION) != IDOK) return;
+    }
+    // Windows 11 goes straight to our page; older versions ignore the parameter and show the list.
+    const std::wstring uri = std::wstring(L"ms-settings:defaultapps?registeredAppUser=") + kAppName;
+    if (reinterpret_cast<INT_PTR>(ShellExecuteW(g.hwnd, L"open", uri.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) <= 32)
+        ShowToast(L"설정 화면을 열지 못했습니다. Windows 설정 → 앱 → 기본 앱에서 BeetleView를 고르세요.");
+}
+
 // Removes the "start with Windows" entry if it belongs to this exe (another copy may have its own).
 // Leaves a note so that UninstallRollback can restore it.
 static const wchar_t* kAutostartNote = L"AutostartRemoved";
+static const wchar_t* kTypesNote = L"FileTypesRemoved";
 static void CleanDragFolder(bool all);
 
 static void UninstallCleanup() {
     CleanDragFolder(true);
+    RegDeleteKeyValueW(HKEY_CURRENT_USER, kRegKey, kTypesNote);
+    if (_wcsicmp(RegisteredCommand().c_str(), OpenCommand().c_str()) == 0) {  // not another copy's
+        RegWriteDword(kTypesNote, 1);
+        UnregisterFileTypes();
+    }
     RegDeleteKeyValueW(HKEY_CURRENT_USER, kRegKey, kAutostartNote);
     wchar_t cmd[2048];
     DWORD size = sizeof(cmd);
@@ -1548,6 +1664,10 @@ static void UninstallCleanup() {
 }
 
 static void UninstallRollback() {
+    if (RegReadDword(kTypesNote, 0)) {
+        RegisterFileTypes();
+        RegDeleteKeyValueW(HKEY_CURRENT_USER, kRegKey, kTypesNote);
+    }
     if (!RegReadDword(kAutostartNote, 0)) return;
     WriteRunEntry();
     RegDeleteKeyValueW(HKEY_CURRENT_USER, kRegKey, kAutostartNote);
@@ -3338,6 +3458,9 @@ static void ShowContextMenu(POINT pt, bool tray = false) {
     HMENU prog = CreatePopupMenu();
     AppendMenuW(prog, MF_STRING | (g.set.trayOnClose ? MF_CHECKED : 0), ID_OPT_TRAY_CLOSE, L"창을 닫으면 트레이에 남기기");
     AppendMenuW(prog, MF_STRING | (AutostartEnabled() ? MF_CHECKED : 0), ID_OPT_AUTOSTART, L"Windows 시작 시 자동 실행");
+    AppendMenuW(prog, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(prog, MF_STRING, ID_DEFAULT_APP, L"이미지 · GIF · 동영상 기본 앱으로 설정...");
+    AppendMenuW(prog, MF_STRING | (RegisteredCommand().empty() ? MF_GRAYED : 0), ID_UNREGISTER_TYPES, L"파일 형식 등록 해제");
 
     if (tray) {
         AppendMenuW(menu, MF_STRING | MF_DEFAULT, ID_TRAY_SHOW, L"BeetleView 열기");
@@ -3514,6 +3637,11 @@ static void OnCommand(UINT id) {
         PostMessageW(g.hwnd, WM_CLOSE, 0, 0);
         break;
     case ID_OPT_TRAY_CLOSE: g.set.trayOnClose = !g.set.trayOnClose; SaveSettings(); break;
+    case ID_DEFAULT_APP: ChooseDefaultApp(); break;
+    case ID_UNREGISTER_TYPES:
+        UnregisterFileTypes();
+        ShowToast(L"파일 형식 등록을 해제했습니다. BeetleView로 열리던 파일은 다음에 열 때 Windows가 앱을 다시 묻습니다.");
+        break;
     case ID_OPT_AUTOSTART: {
         bool on = !AutostartEnabled();
         if (!SetAutostart(on)) {
@@ -4167,6 +4295,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     RegisterCaptureHotkeys();
     CleanDragFolder(false);
     if (HasRunEntry()) WriteRunEntry();  // keep the Run entry pointing at this exe (moved / reinstalled)
+    const std::wstring openCmd = RegisteredCommand();  // the file types too
+    if (!openCmd.empty() && _wcsicmp(openCmd.c_str(), OpenCommand().c_str()) != 0) RegisterFileTypes();
 
     if (argv) {
         if (argc > 1 && argv[1][0] != L'\0' && !startInTray) OpenPath(argv[1]);
