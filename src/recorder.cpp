@@ -12,6 +12,8 @@
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
 
+#include "duration.h"
+#include "recaudio.h"
 #include "recorder.h"
 #include "theme.h"
 
@@ -24,6 +26,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <cwchar>
@@ -59,6 +62,12 @@ const wchar_t* kBorderClass = L"BeetleViewRecBorder";
 const wchar_t* kCountClass = L"BeetleViewRecCountdown";
 constexpr int HK_STOP = 1, HK_PAUSE = 2;
 constexpr UINT_PTR TIMER_TICK = 1, TIMER_COUNT = 2;
+constexpr int kAudioBytesPerSec = 24000;           // AAC, 192 kbit/s
+constexpr LONGLONG kAudioDelay = kAudioRate / 5;  // sound is written this much later than it happens, so all of it has arrived
+
+UINT32 VideoBitrate(double w, double h, int fps) {  // ~0.12 bits per pixel per frame: crisp text without huge files
+    return static_cast<UINT32>(std::clamp(w * h * fps * 0.12, 1.0e6, 40.0e6));
+}
 constexpr COLORREF kKey = RGB(255, 0, 255);  // transparent colour of the border window
 
 int Width(const RECT& r) { return r.right - r.left; }
@@ -145,7 +154,7 @@ struct Grabber {
 // ---------------------------------------------------------------------------
 struct Mp4Writer {
     ComPtr<IMFSinkWriter> w;
-    DWORD stream = 0;
+    DWORD stream = 0, audio = 0;
     UINT W = 0, H = 0;
     LONGLONG frameDur = 0, last = -1;
 
@@ -158,14 +167,11 @@ struct Mp4Writer {
         attr->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, hardware ? TRUE : FALSE);
         RHR(MFCreateSinkWriterFromURL(path.c_str(), nullptr, attr.Get(), &w));
 
-        // ~0.12 bits per pixel per frame: crisp text without huge files.
-        double bps = static_cast<double>(W) * H * fps * 0.12;
-        UINT32 bitrate = static_cast<UINT32>(std::clamp(bps, 1.0e6, 40.0e6));
         ComPtr<IMFMediaType> out, in;
         RHR(MFCreateMediaType(&out));
         out->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
         out->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
-        out->SetUINT32(MF_MT_AVG_BITRATE, bitrate);
+        out->SetUINT32(MF_MT_AVG_BITRATE, VideoBitrate(W, H, static_cast<int>(fps)));
         out->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
         MFSetAttributeSize(out.Get(), MF_MT_FRAME_SIZE, W, H);
         MFSetAttributeRatio(out.Get(), MF_MT_FRAME_RATE, fps, 1);
@@ -181,7 +187,46 @@ struct Mp4Writer {
         MFSetAttributeRatio(in.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
         in->SetUINT32(MF_MT_DEFAULT_STRIDE, W * 4);  // positive stride = top-down rows
         RHR(w->SetInputMediaType(stream, in.Get(), nullptr));
+
+        // The sound track is always there (silent while both sources are off), so they can be switched on later.
+        ComPtr<IMFMediaType> aac, pcm;
+        RHR(MFCreateMediaType(&aac));
+        aac->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+        aac->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_AAC);
+        aac->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+        aac->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, kAudioRate);
+        aac->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, 2);
+        aac->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, kAudioBytesPerSec);
+        RHR(w->AddStream(aac.Get(), &audio));
+        RHR(MFCreateMediaType(&pcm));
+        pcm->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+        pcm->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_PCM);
+        pcm->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+        pcm->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, kAudioRate);
+        pcm->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, 2);
+        pcm->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, 4);
+        pcm->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, kAudioRate * 4);
+        RHR(w->SetInputMediaType(audio, pcm.Get(), nullptr));
         return w->BeginWriting();
+    }
+
+    // Interleaved stereo starting at frame `at` of the recording.
+    HRESULT WriteAudio(const std::vector<int16_t>& px, LONGLONG at) {
+        const DWORD size = static_cast<DWORD>(px.size() * 2);
+        if (!size) return S_OK;
+        ComPtr<IMFMediaBuffer> buf;
+        RHR(MFCreateMemoryBuffer(size, &buf));
+        BYTE* p = nullptr;
+        RHR(buf->Lock(&p, nullptr, nullptr));
+        memcpy(p, px.data(), size);
+        buf->Unlock();
+        RHR(buf->SetCurrentLength(size));
+        ComPtr<IMFSample> s;
+        RHR(MFCreateSample(&s));
+        RHR(s->AddBuffer(buf.Get()));
+        RHR(s->SetSampleTime(at * 10000000LL / kAudioRate));
+        RHR(s->SetSampleDuration(static_cast<LONGLONG>(px.size() / 2) * 10000000LL / kAudioRate));
+        return w->WriteSample(audio, s.Get());
     }
 
     // `px` has rows of `srcWidth` pixels (>= W: odd sizes are cropped to even for H.264).
@@ -324,9 +369,11 @@ struct Session {
     float dpi = 1.0f;
 
     HWND bar = nullptr, border = nullptr, count = nullptr;
-    HFONT font = nullptr, bigFont = nullptr;
+    HFONT font = nullptr, smallFont = nullptr, iconFont = nullptr, bigFont = nullptr;
     int countLeft = 0;
-    int hover = -1;  // button index under the mouse
+    int hover = -1;          // id of the button under the mouse
+    bool holdCount = false;  // the countdown waits while the timer is being set
+    bool inMenu = false;
     bool hotkeys = false;  // F9 / Shift+F9 registered
     State state = State::Countdown;
 
@@ -334,12 +381,21 @@ struct Session {
     HANDLE stopEvt = nullptr, goEvt = nullptr;
     std::atomic<bool> paused{ false };
     std::atomic<long long> recordedMs{ 0 };
+    std::atomic<int> stopAfter{ 0 };       // seconds, 0 = never
+    std::atomic<bool> finishing{ false };  // the worker is closing the file
+    AudioMixer audio;
     std::atomic<bool> live{ false };  // first frame written (encoder start-up can take a few seconds)
     HRESULT hr = S_OK;     // set by the worker before it posts doneMsg
     double seconds = 0;
+    long long bytes = 0;   // current file size, for the control bar
+    ULONGLONG bytesAt = 0;
 };
 
 Session* s = nullptr;
+
+void ExcludeFromCapture(HWND h) {
+    SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE);  // Windows 10 2004+; otherwise ignored
+}
 
 LONGLONG Qpc() {
     LARGE_INTEGER v;
@@ -378,9 +434,14 @@ void Worker(Session* ss) {
             hr = gw.Open(ss->path, Width(area), Height(area));
         }
     }
-    if (SUCCEEDED(hr)) {  // wait for the countdown (or a cancel)
+    if (SUCCEEDED(hr)) {  // wait for the countdown (or a cancel), with the sound devices already running
         HANDLE hs[2] = { ss->stopEvt, ss->goEvt };
-        if (WaitForMultipleObjects(2, hs, FALSE, INFINITE) == WAIT_OBJECT_0) hr = E_ABORT;
+        for (;;) {
+            if (mp4) ss->audio.Discard();
+            const DWORD r = WaitForMultipleObjects(2, hs, FALSE, 50);
+            if (r == WAIT_OBJECT_0) hr = E_ABORT;
+            if (r != WAIT_TIMEOUT) break;
+        }
     }
 
     if (SUCCEEDED(hr)) {
@@ -390,6 +451,20 @@ void Worker(Session* ss) {
         const LONGLONG start = Qpc();
         LONGLONG next = start, pausedTotal = 0, pauseStart = 0, lastT = -1;
         bool wasPaused = false;
+        LONGLONG audioFrom = 0;  // sound before this frame belongs to a pause
+        std::vector<int16_t> pcm;
+        // Time of the recording's start in 100 ns, as the sound devices count it, moved by the pauses.
+        const auto origin = [&] {
+            const LONGLONG q = start + pausedTotal;
+            return q / freq * 10000000LL + q % freq * 10000000LL / freq;
+        };
+        const auto frameAt = [](LONGLONG time) { return time * (kAudioRate / 100) / 100000; };
+        const auto writeAudio = [&](LONGLONG upTo) -> HRESULT {
+            const LONGLONG at = ss->audio.Written();
+            if (upTo <= at) return S_OK;
+            ss->audio.Take(upTo, pcm);
+            return mw.WriteAudio(pcm, at);
+        };
         for (;;) {
             if (WaitForSingleObject(ss->stopEvt, 0) == WAIT_OBJECT_0) break;
             LONGLONG now = Qpc();
@@ -397,7 +472,9 @@ void Worker(Session* ss) {
                 if (!wasPaused) {
                     wasPaused = true;
                     pauseStart = now;
+                    if (mp4) ss->audio.Collect(origin(), audioFrom, frameAt((now - start - pausedTotal) * 10000000LL / freq));
                 }
+                if (mp4) ss->audio.Discard();
                 WaitForSingleObject(ss->stopEvt, 20);
                 continue;
             }
@@ -405,8 +482,15 @@ void Worker(Session* ss) {
                 wasPaused = false;
                 pausedTotal += now - pauseStart;
                 next = now;
+                if (mp4) {
+                    ss->audio.Discard();
+                    ss->audio.Resync();
+                    audioFrom = frameAt((now - start - pausedTotal) * 10000000LL / freq);
+                }
             }
             const LONGLONG t = (now - start - pausedTotal) * 10000000LL / freq;
+            const int limit = ss->stopAfter;
+            if (limit > 0 && t >= limit * 10000000LL) break;  // the timer
             grab.Grab(area, ss->opt.cursor, ss->opt.clicks);
             hr = mp4 ? mw.Write(grab.bits, grab.w, t) : gw.Add(grab.bits, t);
             if (FAILED(hr) && mp4 && usedHardware && lastT < 0) {
@@ -418,6 +502,10 @@ void Worker(Session* ss) {
                 DeleteFileW(ss->path.c_str());
                 hr = mw.Open(ss->path, static_cast<UINT>(Width(area)) & ~1u, static_cast<UINT>(Height(area)) & ~1u, fps, false);
                 if (SUCCEEDED(hr)) hr = mw.Write(grab.bits, grab.w, t);
+            }
+            if (SUCCEEDED(hr) && mp4) {
+                ss->audio.Collect(origin(), audioFrom, frameAt(t) + kAudioRate);
+                hr = writeAudio(frameAt(t) - kAudioDelay);
             }
             if (FAILED(hr)) break;
             lastT = t;
@@ -433,7 +521,12 @@ void Worker(Session* ss) {
                 if (ms) WaitForSingleObject(ss->stopEvt, ms);
             }
         }
+        ss->finishing = true;
         endT = std::max<LONGLONG>(lastT, 0) + 10000000LL / fps;
+        if (mp4 && lastT >= 0 && SUCCEEDED(hr)) {  // the rest of the sound
+            if (!ss->paused) ss->audio.Collect(origin(), audioFrom, frameAt(endT));
+            hr = writeAudio(frameAt(endT));
+        }
         if (lastT < 0) {
             // Stopped before the first frame (e.g. paused while the encoder started): nothing to keep.
             // A real failure (first write / encoder fallback) keeps its error code.
@@ -454,6 +547,7 @@ void Worker(Session* ss) {
     }
     ss->seconds = endT / 1e7;
     ss->hr = hr;
+    ss->audio.Close();
     mw = Mp4Writer{};  // release COM objects before CoUninitialize
     gw = GifWriter{};
     timeEndPeriod(1);
@@ -466,26 +560,82 @@ void Worker(Session* ss) {
 // ---------------------------------------------------------------------------
 int Px(float v) { return static_cast<int>(v * (s ? s->dpi : 1.0f)); }
 
-// Button rectangles (client coords): [0] = pause/resume or cancel, [1] = stop (absent in countdown).
-int Buttons(RECT out[2]) {
+enum ButtonId { B_SYSTEM, B_MIC, B_TIMER, B_MAIN, B_STOP };  // B_MAIN: pause / resume, or start at once
+
+struct Button {
+    int id;
+    RECT r;
+};
+
+// From right to left in the client area. None while the file is being finished.
+std::vector<Button> Buttons() {
+    std::vector<Button> out;
+    if (s->state == State::Stopping || s->finishing) return out;
     RECT rc;
     GetClientRect(s->bar, &rc);
-    const int bh = Px(26), top = (rc.bottom - bh) / 2, gap = Px(6);
-    out[1] = { rc.right - Px(8) - Px(76), top, rc.right - Px(8), top + bh };
-    out[0] = { out[1].left - gap - Px(104), top, out[1].left - gap, top + bh };
-    if (s->state == State::Countdown) {
-        out[0] = out[1];
-        return 1;
+    const int bh = Px(30), top = (rc.bottom - bh) / 2, gap = Px(6);
+    int x = rc.right - Px(8);
+    const auto add = [&](int id, int w) {
+        out.push_back({ id, { x - w, top, x, top + bh } });
+        x -= w + gap;
+    };
+    add(B_STOP, Px(76));
+    add(B_MAIN, Px(112));
+    add(B_TIMER, Px(34));
+    if (s->opt.format == Format::Mp4) {  // a GIF has no sound
+        add(B_MIC, Px(34));
+        add(B_SYSTEM, Px(34));
     }
-    return s->state == State::Recording ? 2 : 0;
+    return out;
 }
 
 int ButtonAt(POINT p) {
-    RECT b[2];
-    int n = Buttons(b);
-    for (int i = 0; i < n; ++i)
-        if (PtInRect(&b[i], p)) return i;
+    for (const auto& b : Buttons())
+        if (PtInRect(&b.r, p)) return b.id;
     return -1;
+}
+
+// Size of the file so far. Asking the open file itself is needed: the folder entry lags behind.
+void UpdateBytes() {
+    const ULONGLONG now = GetTickCount64();
+    if (now < s->bytesAt) return;
+    s->bytesAt = now + 1000;
+    HANDLE f = CreateFileW(s->path.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+        OPEN_EXISTING, 0, nullptr);
+    LARGE_INTEGER size{};
+    if (f == INVALID_HANDLE_VALUE) return;
+    if (GetFileSizeEx(f, &size)) s->bytes = size.QuadPart;
+    CloseHandle(f);
+}
+
+// Expected bytes per second: from what was written so far, or the encoder's setting at first. 0 = unknown.
+double BytesPerSecond() {
+    const long long ms = s->recordedMs;
+    if (ms >= 5000 && s->bytes > 0) return s->bytes * 1000.0 / ms;
+    return s->opt.format == Format::Mp4 ? Mp4BytesPerSecond(Width(s->area), Height(s->area), s->opt.fps) : 0;
+}
+
+// The second line of the bar.
+std::wstring SizeText(bool& warn) {
+    const bool measured = s->recordedMs >= 5000 && s->bytes > 0;
+    const int limit = s->stopAfter;
+    const double rate = BytesPerSecond();
+    std::wstring t;
+    if (s->live) t = L"현재 " + FormatBytes(static_cast<double>(s->bytes)) + L"  ·  ";
+    if (rate <= 0) return t + L"GIF 크기는 화면 변화에 따라 달라집니다";
+    const double expected = rate * (limit > 0 ? limit : 3600);
+    t += (limit > 0 ? std::wstring(L"예상 ") : std::wstring(L"1시간에 ")) + (measured ? L"약 " : L"최대 약 ") + FormatBytes(expected);
+    ULARGE_INTEGER avail{};
+    const std::wstring dir = s->path.substr(0, s->path.find_last_of(L'\\') + 1);
+    if (GetDiskFreeSpaceExW(dir.c_str(), &avail, nullptr, nullptr)) {
+        const double room = static_cast<double>(avail.QuadPart);
+        const double rest = limit > 0 ? std::max(0.0, expected - static_cast<double>(s->bytes)) : rate * 600;  // no timer: ten minutes ahead
+        if (rest > room) {
+            warn = true;
+            return L"디스크 공간 부족 (" + FormatBytes(room) + L" 남음)  ·  " + t;
+        }
+    }
+    return t;
 }
 
 std::wstring Clock(long long ms) {
@@ -522,34 +672,89 @@ void PaintBar(HWND hwnd) {
     SelectObject(dc, ob);
     DeleteObject(db);
 
-    std::wstring status;
-    switch (s->state) {
-    case State::Countdown: status = std::to_wstring(s->countLeft) + L"초 후 녹화 시작"; break;
-    case State::Recording:
-        status = !s->live ? std::wstring(L"준비 중...") : (paused ? L"일시정지  " : L"REC  ") + Clock(s->recordedMs);
-        break;
-    case State::Stopping: status = L"저장 중..."; break;
+    const auto buttons = Buttons();
+    const bool k = s->hotkeys;  // key hints only when F9 / Shift+F9 could be registered (another app may own them)
+    const bool counting = s->state == State::Countdown;
+    const int limit = s->stopAfter;
+    std::wstring status, detail;
+    bool warn = false;
+    if (s->state == State::Stopping || s->finishing) {
+        status = L"저장 중...";
+    } else if (counting) {
+        status = s->holdCount ? std::wstring(L"타이머 설정 중") : std::to_wstring(s->countLeft) + L"초 후 녹화 시작";
+        if (limit > 0) status += L"  (" + duration::Short(limit) + L")";
+        detail = SizeText(warn);
+    } else if (!s->live) {
+        status = L"준비 중...";
+    } else {
+        status = (paused ? L"일시정지  " : L"REC  ") + Clock(s->recordedMs);
+        if (limit > 0) status += L" / " + Clock(limit * 1000LL);
+        detail = SizeText(warn);
     }
-    SetTextColor(dc, theme::Gdi(theme::kInk));
-    RECT tr{ Px(32), 0, rc.right, rc.bottom };
-    DrawTextW(dc, status.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    if (!buttons.empty() && s->hover >= 0) {  // what the button under the mouse does
+        const auto sound = [](const AudioSource& a, const wchar_t* name) {
+            return name + std::wstring(!a.on ? L" 꺼짐 (클릭: 켜기)" : a.state == AudioState::Failed ? L": 장치를 사용할 수 없음" : L" 녹음 켜짐 (클릭: 끄기)");
+        };
+        std::wstring hint;
+        if (s->hover == B_SYSTEM) hint = sound(s->audio.system, L"PC 소리");
+        else if (s->hover == B_MIC) hint = sound(s->audio.mic, L"마이크");
+        else if (s->hover == B_TIMER) hint = limit > 0 ? duration::Format(limit) + L" 뒤 자동 종료 (클릭: 변경)" : std::wstring(L"타이머: 자동 종료 시간 정하기");
+        else if (s->hover == B_MAIN && counting) hint = L"카운트다운을 건너뛰고 바로 시작";
+        if (!hint.empty()) {
+            detail = hint;
+            warn = false;
+        }
+    }
 
-    RECT b[2];
-    int n = Buttons(b);
-    for (int i = 0; i < n; ++i) {
-        const bool stop = s->state == State::Countdown || i == 1;
-        COLORREF c = stop ? (s->hover == i ? RGB(200, 60, 60) : RGB(170, 45, 45)) : theme::Gdi(s->hover == i ? theme::kButtonHot : theme::kButton);
-        SetTextColor(dc, theme::Gdi(stop ? theme::kPearl : theme::kInk));
+    RECT tr{ Px(32), detail.empty() ? 0 : Px(6), buttons.empty() ? rc.right : buttons.back().r.left - Px(6), detail.empty() ? rc.bottom : Px(28) };
+    SetTextColor(dc, theme::Gdi(theme::kInk));
+    DrawTextW(dc, status.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    if (!detail.empty()) {
+        SelectObject(dc, s->smallFont);
+        SetTextColor(dc, theme::Gdi(warn ? theme::kError : theme::kInkSoft));
+        tr = { Px(32), Px(28), tr.right, rc.bottom - Px(5) };
+        DrawTextW(dc, detail.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    }
+
+    for (const auto& b : buttons) {
+        const bool hot = s->hover == b.id, stop = b.id == B_STOP;
+        const bool on = b.id == B_SYSTEM ? s->audio.system.on.load() : b.id == B_MIC ? s->audio.mic.on.load() : b.id == B_TIMER && limit > 0;
+        const COLORREF c = stop ? (hot ? RGB(200, 60, 60) : RGB(170, 45, 45))
+                         : on   ? theme::Gdi(theme::kFern)
+                                : theme::Gdi(hot ? theme::kButtonHot : theme::kButton);
         HBRUSH bb = CreateSolidBrush(c);
-        FillRect(dc, &b[i], bb);
+        FillRect(dc, &b.r, bb);
         DeleteObject(bb);
-        // Key hints only when F9 / Shift+F9 could be registered (another app may own them).
-        const bool k = s->hotkeys;
-        const wchar_t* label = s->state == State::Countdown ? (k ? L"취소  F9" : L"취소")
-                             : i == 1 ? (k ? L"중지  F9" : L"중지")
+        SetTextColor(dc, theme::Gdi(stop || on ? theme::kPearl : theme::kInk));
+        RECT r = b.r;
+        if (b.id <= B_TIMER) {
+            const AudioSource* a = b.id == B_SYSTEM ? &s->audio.system : b.id == B_MIC ? &s->audio.mic : nullptr;
+            const bool failed = a && on && a->state == AudioState::Failed;
+            SelectObject(dc, s->iconFont);
+            DrawTextW(dc, b.id == B_SYSTEM ? L"\xE767" : b.id == B_MIC ? L"\xE720" : L"\xE916", 1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            if (a && (!on || failed)) {  // crossed out
+                HPEN pen = CreatePen(PS_SOLID, std::max(1, Px(2)), theme::Gdi(failed ? theme::kPearl : theme::kError));
+                HGDIOBJ old = SelectObject(dc, pen);
+                MoveToEx(dc, b.r.left + Px(8), b.r.top + Px(6), nullptr);
+                LineTo(dc, b.r.right - Px(8), b.r.bottom - Px(6));
+                SelectObject(dc, old);
+                DeleteObject(pen);
+            }
+            if (a && on && a->state == AudioState::Ok) {  // how loud it is (square root: quiet sounds show, too)
+                const double v = std::sqrt(a->level / 32767.0);
+                RECT m{ b.r.left, b.r.bottom - Px(4), b.r.left + static_cast<LONG>((b.r.right - b.r.left) * v), b.r.bottom };
+                HBRUSH mb = CreateSolidBrush(theme::Gdi(theme::kGold));
+                FillRect(dc, &m, mb);
+                DeleteObject(mb);
+            }
+            continue;
+        }
+        SelectObject(dc, s->font);
+        const wchar_t* label = stop ? (counting ? (k ? L"취소  F9" : L"취소") : (k ? L"중지  F9" : L"중지"))
+                             : counting ? (k ? L"바로 시작  ⇧F9" : L"바로 시작")
                              : paused ? (k ? L"계속  ⇧F9" : L"계속")
                                       : (k ? L"일시정지  ⇧F9" : L"일시정지");
-        DrawTextW(dc, label, -1, &b[i], DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        DrawTextW(dc, label, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
 
     BitBlt(wdc, 0, 0, rc.right, rc.bottom, dc, 0, 0, SRCCOPY);
@@ -575,6 +780,69 @@ void StartRecordingNow() {
     KillTimer(s->bar, TIMER_COUNT);
     s->state = State::Recording;
     SetEvent(s->goEvt);
+    RefreshUi();
+}
+
+// Chosen before the recording starts: kept for the next one, too. Afterwards: only for this recording.
+void ToggleSound(AudioSource& a, bool& option) {
+    a.on = !a.on;
+    if (s->state == State::Countdown) option = a.on;
+    RefreshUi();
+}
+
+void AskTimer() {
+    RECT r;
+    GetWindowRect(s->bar, &r);
+    duration::Ask(r, s->stopAfter, [] { return s ? static_cast<int>(s->recordedMs / 1000) : 0; },
+        [](int sec) {
+            if (!s) return;
+            s->holdCount = false;
+            if (sec) s->stopAfter = sec;
+            RefreshUi();
+        },
+        [](int sec) {
+            const double rate = s ? BytesPerSecond() : 0;
+            return rate > 0 ? L"  ·  최대 " + FormatBytes(rate * sec) : std::wstring();
+        });
+    s->holdCount = true;
+}
+
+void TimerMenu() {
+    static const int presets[] = { 60, 5 * 60, 10 * 60, 30 * 60, 3600, 2 * 3600 };
+    enum : UINT { CMD_OFF = 1, CMD_ASK, CMD_COUNTDOWN, CMD_PRESET };
+    HMENU m = CreatePopupMenu();
+    const int limit = s->stopAfter;
+    bool listed = limit == 0;
+    AppendMenuW(m, MF_STRING | (limit == 0 ? MF_CHECKED : 0), CMD_OFF, L"자동 종료 안 함");
+    for (UINT i = 0; i < ARRAYSIZE(presets); ++i) {
+        listed = listed || limit == presets[i];
+        AppendMenuW(m, MF_STRING | (limit == presets[i] ? MF_CHECKED : 0) | (presets[i] * 1000LL <= s->recordedMs ? MF_GRAYED : 0), CMD_PRESET + i,
+            (duration::Format(presets[i]) + L" 녹화 후 종료").c_str());
+    }
+    AppendMenuW(m, MF_STRING | (listed ? 0 : MF_CHECKED), CMD_ASK,
+        listed ? L"직접 입력 (예: 1h20m30s)..." : (L"직접 입력: " + duration::Short(limit) + L"...").c_str());
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING | (s->opt.countdown ? MF_CHECKED : 0), CMD_COUNTDOWN, L"녹화 시작 전 카운트다운 (다음 녹화부터)");
+
+    RECT at{};
+    for (const auto& b : Buttons())
+        if (b.id == B_TIMER) at = b.r;
+    MapWindowPoints(s->bar, nullptr, reinterpret_cast<POINT*>(&at), 2);
+    TPMPARAMS avoid{ sizeof(avoid), at };
+    Session* const before = s;
+    HWND bar = s->bar, fg = GetForegroundWindow();
+    s->holdCount = s->inMenu = true;
+    SetForegroundWindow(bar);  // or a click elsewhere wouldn't close the menu
+    const UINT cmd = static_cast<UINT>(TrackPopupMenuEx(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_VERTICAL, at.left, at.bottom, bar, &avoid));
+    DestroyMenu(m);
+    if (!s || s != before) return;  // the recording ended meanwhile
+    s->inMenu = s->holdCount = false;
+    if (fg && cmd != CMD_ASK) SetForegroundWindow(fg);  // back to the recorded app
+    if (s->state == State::Stopping || s->finishing) return;
+    if (cmd == CMD_OFF) s->stopAfter = 0;
+    else if (cmd == CMD_ASK) AskTimer();
+    else if (cmd == CMD_COUNTDOWN) s->opt.countdown = !s->opt.countdown;
+    else if (cmd >= CMD_PRESET && presets[cmd - CMD_PRESET] * 1000LL > s->recordedMs) s->stopAfter = presets[cmd - CMD_PRESET];
     RefreshUi();
 }
 
@@ -608,24 +876,32 @@ LRESULT CALLBACK BarProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
     case WM_LBUTTONUP: {
         POINT p{ static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)) };
-        int b = ButtonAt(p);
-        if (b < 0) return 0;
-        if (s->state == State::Countdown || b == 1) Stop();
-        else TogglePause();
+        switch (ButtonAt(p)) {
+        case B_SYSTEM: ToggleSound(s->audio.system, s->opt.systemSound); break;
+        case B_MIC: ToggleSound(s->audio.mic, s->opt.microphone); break;
+        case B_TIMER: TimerMenu(); break;
+        case B_MAIN: TogglePause(); break;
+        case B_STOP: Stop(); break;
+        }
         return 0;
     }
+    case WM_ENTERIDLE:  // the timer menu is open: keep it out of the recording
+        if (wParam == MSGF_MENU && lParam) ExcludeFromCapture(reinterpret_cast<HWND>(lParam));
+        return 0;
     case WM_HOTKEY:
         if (wParam == HK_STOP) Stop();
         else if (wParam == HK_PAUSE) TogglePause();
         return 0;
     case WM_TIMER:
         if (wParam == TIMER_COUNT) {
+            if (s->holdCount) return 0;
             if (--s->countLeft <= 0) StartRecordingNow();
             else {
                 if (s->count) InvalidateRect(s->count, nullptr, FALSE);
                 RefreshUi();
             }
         } else {
+            if (s->live && !s->finishing) UpdateBytes();
             InvalidateRect(hwnd, nullptr, FALSE);
         }
         return 0;
@@ -659,6 +935,11 @@ LRESULT CALLBACK BorderProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 }
 
 LRESULT CALLBACK CountProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (msg == WM_LBUTTONUP && s) {
+        StartRecordingNow();  // destroys this window
+        return 0;
+    }
+    if (msg == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
     if (msg == WM_PAINT && s) {
         PAINTSTRUCT ps;
         HDC dc = BeginPaint(hwnd, &ps);
@@ -671,7 +952,12 @@ LRESULT CALLBACK CountProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         SetTextColor(dc, theme::Gdi(theme::kFern));
         HGDIOBJ of = SelectObject(dc, s->bigFont);
         std::wstring n = std::to_wstring(std::max(1, s->countLeft));
-        DrawTextW(dc, n.c_str(), -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        RECT nr{ 0, 0, rc.right, rc.bottom - Px(24) };
+        DrawTextW(dc, n.c_str(), -1, &nr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        SelectObject(dc, s->smallFont);
+        SetTextColor(dc, theme::Gdi(theme::kInkSoft));
+        nr = { 0, rc.bottom - Px(34), rc.right, rc.bottom - Px(8) };
+        DrawTextW(dc, L"클릭하면 바로 시작", -1, &nr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         SelectObject(dc, of);
         EndPaint(hwnd, &ps);
         return 0;
@@ -699,10 +985,6 @@ void RegisterClasses() {
     done = true;
 }
 
-void ExcludeFromCapture(HWND h) {
-    SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE);  // Windows 10 2004+; otherwise ignored
-}
-
 // Bar goes just below the area, or above it, or inside its top-right corner when neither fits.
 POINT BarPosition(int w, int h) {
     MONITORINFO mi{ sizeof(mi) };
@@ -728,6 +1010,16 @@ bool IsWholeMonitor(const RECT& r) {
 
 }  // namespace
 
+double Mp4BytesPerSecond(int w, int h, int fps) { return VideoBitrate(w, h, fps) / 8.0 + kAudioBytesPerSec; }
+
+std::wstring FormatBytes(double b) {
+    wchar_t buf[32];
+    if (b < 1024 * 1024) swprintf_s(buf, L"%.0fKB", b / 1024);
+    else if (b < 1000.0 * 1024 * 1024) swprintf_s(buf, b < 10.0 * 1024 * 1024 ? L"%.1fMB" : L"%.0fMB", b / 1024 / 1024);
+    else swprintf_s(buf, L"%.1fGB", b / 1024 / 1024 / 1024);
+    return buf;
+}
+
 bool Begin(const RECT& area, const Options& opt, const std::wstring& path, HWND notify, UINT doneMsg) {
     if (s || Width(area) < 16 || Height(area) < 16) return false;
     RegisterClasses();
@@ -737,6 +1029,9 @@ bool Begin(const RECT& area, const Options& opt, const std::wstring& path, HWND 
     s->path = path;
     s->notify = notify;
     s->doneMsg = doneMsg;
+    s->stopAfter = std::max(0, opt.stopAfter);
+    s->audio.system.on = opt.systemSound && opt.format == Format::Mp4;
+    s->audio.mic.on = opt.microphone && opt.format == Format::Mp4;
     UINT dx = 96, dy = 96;
     if (FAILED(GetDpiForMonitor(MonitorFromRect(&area, MONITOR_DEFAULTTONEAREST), MDT_EFFECTIVE_DPI, &dx, &dy))) dx = GetDpiForSystem();
     s->dpi = dx / 96.0f;  // size the bar / countdown for the monitor being recorded
@@ -744,11 +1039,15 @@ bool Begin(const RECT& area, const Options& opt, const std::wstring& path, HWND 
     s->goEvt = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     s->font = CreateFontW(-Px(14), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
         CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Malgun Gothic");
+    s->smallFont = CreateFontW(-Px(12), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+        CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Malgun Gothic");
+    s->iconFont = CreateFontW(-Px(16), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+        CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH, L"Segoe MDL2 Assets");
     s->bigFont = CreateFontW(-Px(96), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
         CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
     HINSTANCE inst = GetModuleHandleW(nullptr);
 
-    const int bw = Px(380), bh = Px(42);
+    const int bw = Px(600), bh = Px(54);
     POINT bp = BarPosition(bw, bh);
     s->bar = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, kBarClass, L"BeetleView 녹화", WS_POPUP,
         bp.x, bp.y, bw, bh, nullptr, nullptr, inst, nullptr);
@@ -783,7 +1082,7 @@ bool Begin(const RECT& area, const Options& opt, const std::wstring& path, HWND 
         s->countLeft = 3;
         const int cs = Px(160);
         int cx = (area.left + area.right) / 2 - cs / 2, cy = (area.top + area.bottom) / 2 - cs / 2;
-        s->count = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+        s->count = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
             kCountClass, L"", WS_POPUP, cx, cy, cs, cs, nullptr, nullptr, inst, nullptr);
         if (s->count) {
             SetLayeredWindowAttributes(s->count, 0, 210, LWA_ALPHA);
@@ -800,13 +1099,14 @@ bool Begin(const RECT& area, const Options& opt, const std::wstring& path, HWND 
     HRGN barRgn = CreateRoundRectRgn(0, 0, bw + 1, bh + 1, Px(10), Px(10));
     SetWindowRgn(s->bar, barRgn, FALSE);
     ShowWindow(s->bar, SW_SHOWNOACTIVATE);
-    SetTimer(s->bar, TIMER_TICK, 250, nullptr);
+    SetTimer(s->bar, TIMER_TICK, 100, nullptr);
     return true;
 }
 
 bool Active() { return s != nullptr; }
 
 void TogglePause() {
+    if (s && s->state == State::Countdown) return StartRecordingNow();  // skip the countdown
     if (!s || s->state != State::Recording || !s->live) return;  // nothing to pause while the encoder starts
     s->paused = !s->paused;
     RefreshUi();
@@ -826,6 +1126,8 @@ void Stop() {
 
 bool Finish(Result& out) {
     if (!s) return false;
+    duration::Dismiss();
+    if (s->inMenu) EndMenu();
     if (s->stopEvt) SetEvent(s->stopEvt);
     if (s->worker.joinable()) s->worker.join();
     if (s->bar) {
@@ -836,12 +1138,17 @@ bool Finish(Result& out) {
     if (s->border) DestroyWindow(s->border);
     if (s->count) DestroyWindow(s->count);
     if (s->font) DeleteObject(s->font);
+    if (s->smallFont) DeleteObject(s->smallFont);
+    if (s->iconFont) DeleteObject(s->iconFont);
     if (s->bigFont) DeleteObject(s->bigFont);
     if (s->stopEvt) CloseHandle(s->stopEvt);
     if (s->goEvt) CloseHandle(s->goEvt);
     out.hr = s->hr;
     out.path = s->path;
     out.seconds = s->seconds;
+    out.opt = s->opt;
+    out.systemFailed = s->audio.system.on && !s->audio.system.heard && s->audio.system.state == AudioState::Failed;
+    out.microphoneFailed = s->audio.mic.on && !s->audio.mic.heard && s->audio.mic.state == AudioState::Failed;
     delete s;
     s = nullptr;
     return true;

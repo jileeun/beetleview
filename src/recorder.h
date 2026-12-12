@@ -1,6 +1,6 @@
 // BeetleView screen recorder: records a screen area to MP4 (H.264) or animated GIF.
 // Shows a 3-2-1 countdown, a border around the area and a small control bar
-// (timer, pause, stop). The bar and border are excluded from the recording.
+// (time, file size, sound switches, timer, pause, stop). The bar and border are excluded from the recording.
 #pragma once
 
 #include <windows.h>
@@ -16,6 +16,9 @@ struct Options {
     bool cursor = true;       // draw the mouse cursor
     bool clicks = true;       // ring around the cursor while a mouse button is down
     bool countdown = true;    // 3-2-1 before recording starts
+    bool systemSound = true;  // MP4 only: record what the PC plays ...
+    bool microphone = false;  // ... and the microphone
+    int stopAfter = 0;        // seconds of recording after which it ends by itself (0 = only by hand)
 };
 
 struct Result {
@@ -23,7 +26,13 @@ struct Result {
                               // E_ABORT (cancelled / nothing recorded) or an error
     std::wstring path;
     double seconds = 0;       // recorded length (pauses excluded)
+    Options opt;              // as chosen in the control bar before the recording started
+    bool systemFailed = false, microphoneFailed = false;  // switched on, but the device never worked
 };
+
+// Upper estimate of an MP4's size in bytes per second (a still screen takes far less).
+double Mp4BytesPerSecond(int w, int h, int fps);
+std::wstring FormatBytes(double bytes);
 
 // Starts a recording session of `area` (screen coordinates) into `path`.
 // When the session ends for any reason (stop button, F9, error), `doneMsg` is posted to `notify`;
