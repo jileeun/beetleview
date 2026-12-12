@@ -81,7 +81,7 @@ struct Reader : File {
 
 struct Writer : File {
     explicit Writer(const std::wstring& path) {
-        h = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        h = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (h == INVALID_HANDLE_VALUE) Stop(L"그 위치에 파일을 만들 수 없습니다.");
     }
     void Write(const uint8_t* p, size_t n) {
@@ -167,7 +167,8 @@ bool IsContainer(u32 t) {
     return t == CC("moov") || t == CC("trak") || t == CC("mdia") || t == CC("minf") || t == CC("stbl") || t == CC("edts");
 }
 
-std::vector<Box> ParseBoxes(const uint8_t* p, size_t n) {
+std::vector<Box> ParseBoxes(const uint8_t* p, size_t n, int depth = 0) {
+    if (depth > 16) Broken();
     std::vector<Box> out;
     while (n >= 8) {
         u64 size = Get(p, 4);
@@ -181,7 +182,7 @@ std::vector<Box> ParseBoxes(const uint8_t* p, size_t n) {
             size = n;
         }
         if (size < head || size > n) Broken();
-        if (IsContainer(b.type)) b.kids = ParseBoxes(p + head, static_cast<size_t>(size) - head);
+        if (IsContainer(b.type)) b.kids = ParseBoxes(p + head, static_cast<size_t>(size) - head, depth + 1);
         else b.data.assign(p + head, p + size);
         out.push_back(std::move(b));
         p += size;
@@ -286,7 +287,12 @@ struct Track {
         if (!fixedSize) sizes = Table(&stsz, 12, 4);
         if (handler == CC("soun") && fixedSize == 1) {  // QuickTime counts uncompressed sound this way
             if (!IsPcm(format) || stsd.size() < 44) Stop(L"이 영상의 소리 형식은 자를 수 없습니다.");
-            const u64 version = Get(stsd.data() + 24, 2), channels = Get(stsd.data() + 32, 2), bits = Get(stsd.data() + 34, 2);
+            const u64 version = Get(stsd.data() + 24, 2), channels = Get(stsd.data() + 32, 2);
+            u64 bits = Get(stsd.data() + 34, 2);
+            if (format == CC("ulaw") || format == CC("alaw")) bits = 8;  // files often give the decoded size, 16
+            if (format == CC("in24")) bits = 24;
+            if (format == CC("in32") || format == CC("fl32")) bits = 32;
+            if (format == CC("fl64")) bits = 64;
             if (version == 1 && stsd.size() >= 60) fixedSize = static_cast<u32>(Get(stsd.data() + 52, 4));
             else fixedSize = version == 0 ? static_cast<u32>(channels * bits / 8) : 0;
             if (!fixedSize) Stop(L"이 영상의 소리 형식은 자를 수 없습니다.");
@@ -995,7 +1001,9 @@ bool Supported(const std::wstring& path) {
 }
 
 void Run(Job& job) {
-    const std::wstring part = job.dst + L".part";
+    // Never a file that is there already: it could be someone's download.
+    std::wstring part = job.dst + L".part";
+    for (int i = 2; GetFileAttributesW(part.c_str()) != INVALID_FILE_ATTRIBUTES; ++i) part = job.dst + L"." + std::to_wstring(i) + L".part";
     bool made = false;
     try {
         Reader in(job.src);

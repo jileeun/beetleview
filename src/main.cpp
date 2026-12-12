@@ -5227,6 +5227,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
     case WM_QUERYENDSESSION:
         // Ask Windows to wait while WM_ENDSESSION finishes the files.
         if (recorder::Active()) ShutdownBlockReasonCreate(hwnd, L"화면 녹화를 저장하고 있습니다.");
+        else if (g.trimJob) ShutdownBlockReasonCreate(hwnd, L"영상을 저장하고 있습니다.");
         else if (g.unsaved || EditsUnsaved()) ShutdownBlockReasonCreate(hwnd, L"캡처를 저장하고 있습니다.");
         // Only an installer's Restart Manager should start us again (quietly, in the tray). Registering this
         // all the time would also reopen the app at the next sign-in if "restart apps" is on in Windows.
@@ -5242,9 +5243,11 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         // Log-off / shutdown, or an installer's Restart Manager closing us for an upgrade/uninstall
         // (ENDSESSION_CLOSEAPP): finish a recording, keep an unsaved capture and leave without prompts.
         if (wParam) {
+            if (g.trimJob) g.trimJob->cancel = true;  // may take too long to finish
             const bool recording = recorder::Active();
             if (recording) recorder::Stop();  // let the encoder finish while the capture is written
             SaveUnsavedQuietly();
+            CancelTrim();  // leaves no unfinished file behind
             if (recording) {
                 recorder::Result r;
                 recorder::Finish(r);
