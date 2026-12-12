@@ -211,7 +211,7 @@ struct Page {
     ComPtr<IWICBitmap> image, original;
     POINT origin{};
     annotate::Doc doc;
-    unsigned fileRev = 0, turnRev = 0;
+    unsigned fileRev = 0, fileCrop = 0, turnRev = 0;
     int imageTurns = 0;
     bool unsaved = false;            // a capture without a file
     bool fit = true;
@@ -325,6 +325,7 @@ struct App {
     annotate::Pixels pixels;         // of `image`, for the mosaic
     bool edit = false;
     unsigned fileRev = 0;            // doc revision that the file on screen contains
+    unsigned fileCrop = 0;           // ... and its doc.CropRev()
     int nudgeItem = -1;
     unsigned nudgeRev = 0;           // doc revision made by the last arrow key move (0 = none)
     annotate::Tool tool = annotate::Tool::Rect;
@@ -491,6 +492,8 @@ static void InPlaceCopy();
 static void InPlaceCancel();
 static void DragOut();
 static bool EditsUnsaved();
+static bool CroppedSinceFile();
+static std::wstring EditedName(const std::wstring& stem, bool cropped);
 static float TabBarHeight();
 static bool CaptureTab();
 static void StepTab(int delta);
@@ -1155,7 +1158,7 @@ static void SeekToX(int x) {
 static void CloseMedia() {
     EndTextEdit(false);
     g.doc.Clear();
-    g.fileRev = g.nudgeRev = 0;
+    g.fileRev = g.fileCrop = g.nudgeRev = 0;
     g.edit = false;
     g.selItem = g.hotButton = -1;
     g.editDrag = EditDrag::None;
@@ -2528,6 +2531,10 @@ static bool SaveWithDialog(IWICBitmapSource* src, std::wstring& savedPath) {
         fs::path p(g.files[g.fileIndex]);
         name = p.stem().wstring();
         folder = p.parent_path().wstring();
+        if (g.kind == MediaKind::Image && (g.doc.Rev() || g.doc.Rev() != g.fileRev)) {  // the original stays unless it is chosen
+            const bool cropped = g.doc.CropRev() || CroppedSinceFile();
+            name = fs::path(NewPathNamed(folder, EditedName(name, cropped), L".png")).stem().wstring();
+        }
     }
     dlg->SetFileName(name.c_str());
     SHCreateDirectoryExW(nullptr, folder.c_str(), nullptr);
@@ -2681,6 +2688,7 @@ static void SaveAsDialog() {
         ApplySaved(path);  // its annotations can still be changed
     } else if (g.fileIndex >= 0 && _wcsicmp(path.c_str(), g.files[g.fileIndex].c_str()) == 0) {
         g.fileRev = g.doc.Rev();
+        g.fileCrop = g.doc.CropRev();
     }
     FileWritten(path, g.tab);
     UpdateTitle();
@@ -2897,7 +2905,7 @@ constexpr int kEditColorCount = static_cast<int>(ARRAYSIZE(kEditColors));
 constexpr int kEditSizeCount = 3;
 
 // Toolbar buttons: tools are 0..10, then these.
-enum : int { EB_COLOR = 20, EB_SIZE = 40, EB_TURN_LEFT = 45, EB_TURN_RIGHT, EB_UNDO = 50, EB_REDO, EB_DELETE, EB_DRAG, EB_COPY, EB_SAVE, EB_CLOSE };
+enum : int { EB_COLOR = 20, EB_SIZE = 40, EB_TURN_LEFT = 45, EB_TURN_RIGHT, EB_UNDO = 50, EB_REDO, EB_DELETE, EB_DRAG, EB_COPY, EB_SAVE, EB_CLOSE, EB_SAVE_AS };
 
 struct EditButton {
     int id;
@@ -2919,7 +2927,7 @@ static RECT LayoutEditBar(std::vector<EditButton>* out) {
         { EB_SIZE, EB_SIZE + 1, EB_SIZE + 2, -1 },
         { EB_TURN_LEFT, EB_TURN_RIGHT, -1 },  // not on the screen: the capture must stay where it was
         { EB_UNDO, EB_REDO, EB_DELETE, -1 },
-        { EB_DRAG, EB_COPY, EB_SAVE, EB_CLOSE, -1 },
+        { EB_DRAG, EB_COPY, EB_SAVE, EB_SAVE_AS, EB_CLOSE, -1 },
     };
     const bool named = NamedButtons();
     const auto px = [](float v) { return static_cast<int>(v * g.dpi); };
@@ -2945,6 +2953,7 @@ static RECT LayoutEditBar(std::vector<EditButton>* out) {
         }
         const int cell = px(!named ? 34.0f : grp[0] == EB_SIZE ? 36.0f : 42.0f);
         for (const int* id = grp; *id >= 0; ++id) {
+            if (*id == EB_SAVE_AS && g.inplace.on) continue;  // there is no file yet: saving always asks
             if (x + cell > width - pad && x > pad) {
                 x = pad;
                 y += rowH;
@@ -3064,6 +3073,21 @@ static bool ShowingOwnCapture() {
 
 // True if our capture's file lacks the edits on screen (even if they were saved to another file).
 static bool OwnCaptureOutdated() { return g.image && ShowingOwnCapture() && g.doc.Rev() != g.fileRev; }
+
+// True if the image was cropped (or a crop was undone) since its file was written. Saving must not replace the
+// file without asking then: what was cut off would be lost.
+static bool CroppedSinceFile() { return g.doc.CropRev() != g.fileCrop; }
+
+// Suggested name for an edited version of the image file `stem`, so that the two can be told apart.
+static std::wstring EditedName(const std::wstring& stem, bool cropped) {
+    const std::wstring suffix = cropped ? L"_자르기" : L"_편집";
+    const size_t at = stem.rfind(suffix);  // also "name_자르기 (2)"
+    if (at == std::wstring::npos) return stem + suffix;
+    const std::wstring rest = stem.substr(at + suffix.size());
+    const bool counted = rest.size() > 3 && rest.compare(0, 2, L" (") == 0 && rest.back() == L')' &&
+                         rest.find_first_not_of(L"0123456789", 2) == rest.size() - 1;
+    return rest.empty() || counted ? stem.substr(0, at + suffix.size()) : stem + suffix;
+}
 
 // --- Text entry: a real edit control, so the Korean IME works as usual ---
 static WNDPROC g_editProc = nullptr;
@@ -3207,7 +3231,8 @@ static bool ApplyCrop() {
     if (!g.cropSet || !g.image) return true;
     const RECT r = g.crop;
     const int w = r.right - r.left, h = r.bottom - r.top;
-    if (w != static_cast<int>(g.imgW) || h != static_cast<int>(g.imgH)) {
+    const bool smaller = w != static_cast<int>(g.imgW) || h != static_cast<int>(g.imgH);
+    if (smaller) {
         ComPtr<IWICBitmap> bmp;
         if (FAILED(g.wic->CreateBitmapFromSourceRect(g.image.Get(), r.left, r.top, w, h, &bmp))) {
             ShowToast(L"이미지를 자르지 못했습니다.");
@@ -3222,10 +3247,13 @@ static bool ApplyCrop() {
             return b.right + m <= 0 || b.bottom + m <= 0 || b.left - m >= w || b.top - m >= h;
         }), items.end());
         g.doc.SetImage(bmp.Get(), { g.origin.x + r.left, g.origin.y + r.top });
+        g.doc.MarkCropped();
         g.selItem = -1;
         SyncDocImage();
     }
     LeaveCropTool();
+    if (smaller && !g.inplace.on && !g.unsaved && g.fileIndex >= 0)
+        ShowToast(L"잘랐습니다. 원본 파일은 그대로이고, 저장하면 새 이름으로 저장합니다.  ·  Ctrl+Z: 되돌리기");
     EditChanged();
     return true;
 }
@@ -3450,7 +3478,8 @@ static void SetEditMode(bool on) {
     EditChanged();
 }
 
-// Ctrl+S while editing: our own captures are updated in place, anything else goes through "save as".
+// Ctrl+S while editing: our own captures are updated in place, unless they were cropped. That and anything else
+// goes through "save as".
 static void SaveEdits() {
     if (g.inplace.on) return InPlaceSave();
     if (!FinishInput()) return;
@@ -3463,6 +3492,7 @@ static void SaveEdits() {
         ShowToast(L"이미 저장되어 있습니다: " + path);
         return;
     }
+    if (CroppedSinceFile()) return SaveAsDialog();
     ComPtr<IWICBitmap> bmp;
     if (FAILED(ImageToSave(bmp)) || FAILED(SaveImageFile(bmp.Get(), path))) {
         ShowToast(L"저장하지 못했습니다: " + path);
@@ -3471,6 +3501,7 @@ static void SaveEdits() {
     g.doc.MarkSaved();  // the next turn is a step of its own
     g.turnRev = 0;
     g.fileRev = g.doc.Rev();
+    g.fileCrop = g.doc.CropRev();
     FileWritten(path, g.tab);
     UpdateTitle();
     ShowToast(L"저장했습니다: " + path);
@@ -3530,6 +3561,7 @@ static void EditPress(int id) {
     case EB_DELETE: DeleteSelected(); break;
     case EB_COPY: CopyCurrentImage(); break;
     case EB_SAVE: SaveEdits(); break;
+    case EB_SAVE_AS: SaveAsDialog(); break;
     case EB_CLOSE: g.inplace.on ? InPlaceCancel() : SetEditMode(false); break;
     default:
         if (id == static_cast<int>(Tool::Crop)) {
@@ -3836,6 +3868,7 @@ static std::wstring EditButtonName(int id) {
     case EB_DRAG: return L"끌어서 밖으로 사본 보내기";
     case EB_COPY: return g.inplace.on ? L"복사하고 닫기 (Ctrl+C)" : L"클립보드에 복사 (Ctrl+C)";
     case EB_SAVE: return g.inplace.on ? L"저장 · 폴더와 이름 고르기 (Ctrl+S)" : L"저장 (Ctrl+S)";
+    case EB_SAVE_AS: return L"다른 이름으로 저장 (Ctrl+Shift+S)";
     case EB_CLOSE: return g.inplace.on ? L"캡처 취소 (Esc)" : L"편집 끝내기 (E)";
     default: return L"";
     }
@@ -3855,6 +3888,7 @@ static const wchar_t* EditButtonLabel(int id) {
     case EB_DRAG: return L"내보내기";
     case EB_COPY: return L"복사";
     case EB_SAVE: return L"저장";
+    case EB_SAVE_AS: return L"다른이름";
     case EB_CLOSE: return L"편집 끝";
     default: return L"";
     }
@@ -3943,7 +3977,7 @@ static void DrawEditBar() {
             else annotate::Draw(EditGfx(), g.rt.Get(), g.brush.Get(), it);
         } else {
             const wchar_t* glyph = b.id == EB_TURN_LEFT || b.id == EB_TURN_RIGHT ? L"\xE7AD" : b.id == EB_UNDO ? L"\xE7A7" : b.id == EB_REDO ? L"\xE7A6" : b.id == EB_DELETE ? L"\xE74D" : b.id == EB_DRAG ? L"\xE72D"
-                                 : b.id == EB_COPY ? L"\xE8C8" : b.id == EB_SAVE ? L"\xE74E" : L"\xE711";
+                                 : b.id == EB_COPY ? L"\xE8C8" : b.id == EB_SAVE ? L"\xE74E" : b.id == EB_SAVE_AS ? L"\xE792" : L"\xE711";
             if (b.id == EB_TURN_LEFT)  // mirrored
                 g.rt->SetTransform(D2D1::Matrix3x2F::Scale(-1, 1, D2D1::Point2F((r.left + r.right) / 2, 0)));
             DrawLabel(glyph, g.fontIcon.Get(), r, D2D1::ColorF(ink));
@@ -3963,11 +3997,12 @@ static void DrawEditBar() {
 }
 
 // If an unsaved capture or unsaved edits are on screen, asks whether to save it before it is replaced.
-// Yes: save where the user picks (our own captures: to their file). No: discard.
+// Yes: save where the user picks (our own captures: to their file, unless cropped). No: discard.
 // Returns false when the user cancelled, in which case the capture must be kept.
 static bool ResolveUnsaved() {
     EndTextEdit(true);
-    const bool own = ShowingOwnCapture();
+    const bool own = ShowingOwnCapture() && !(g.tool == Tool::Crop && g.cropSet) &&
+                     !CroppedSinceFile();
     if ((!g.unsaved || !g.image) && !EditsUnsaved()) return true;
     int r;
     {
@@ -3998,7 +4033,10 @@ static bool ResolveUnsaved() {
         }
         g.doc.MarkSaved();  // the next turn is a step of its own
         g.turnRev = 0;
-        if (own || CaptureTab()) g.fileRev = g.doc.Rev();
+        if (own || CaptureTab()) {
+            g.fileRev = g.doc.Rev();
+            g.fileCrop = g.doc.CropRev();
+        }
         if (g.fileIndex >= 0) FileWritten(other.empty() ? g.files[g.fileIndex] : other, g.tab);
     }
     return true;  // "no" changes nothing here: the caller drops the image
@@ -4033,6 +4071,7 @@ static Page LivePage() {
     p.origin = g.origin;
     p.doc = g.doc;
     p.fileRev = g.fileRev;
+    p.fileCrop = g.fileCrop;
     p.turnRev = g.turnRev;
     p.imageTurns = g.imageTurns;
     p.unsaved = g.unsaved;
@@ -4077,6 +4116,7 @@ static void RestorePage(const Page& p) {
         g.origin = p.origin;
         g.doc = p.doc;
         g.fileRev = p.fileRev;
+        g.fileCrop = p.fileCrop;
         g.turnRev = p.turnRev;
         g.imageTurns = p.imageTurns;
         g.unsaved = p.unsaved;
@@ -4318,6 +4358,7 @@ static void ApplySaved(const std::wstring& path) {
     g.doc.MarkSaved();
     g.turnRev = 0;
     g.fileRev = g.doc.Rev();
+    g.fileCrop = g.doc.CropRev();
     g.ownCaptures.push_back(path);
 }
 
@@ -4378,7 +4419,8 @@ static bool AnythingUnsaved() {
 }
 
 // Saves captures without a file to the capture folder, without questions. Changed ones go to their own file, or to
-// a new one if `quiet`: nobody was asked, so no file may be replaced; then the edits of other images are kept, too.
+// a new one if they were cropped or if `quiet`: nobody was asked, so no file may be replaced; then the edits of
+// other images are kept, too.
 // Returns the number of files written, or -1 if something could not be saved.
 static int SaveTabs(bool quiet) {
     int saved = 0;
@@ -4388,9 +4430,11 @@ static int SaveTabs(bool quiet) {
         const Page p = i == g.tab ? LivePage() : g.tabs[i];
         if (quiet && !p.unsaved && !p.doc.Dirty()) continue;  // only turned
         const bool hasFile = !p.unsaved && p.fileIndex >= 0 && p.fileIndex < static_cast<int>(p.files.size());
-        const std::wstring name = hasFile ? fs::path(p.files[p.fileIndex]).stem().wstring() : p.name;
+        const bool cropped = hasFile && p.doc.CropRev() != p.fileCrop;
+        std::wstring name = hasFile ? fs::path(p.files[p.fileIndex]).stem().wstring() : p.name;
+        if (cropped) name = EditedName(name, true);
         std::wstring path;
-        if (hasFile && !quiet) path = WritePage(p, p.files[p.fileIndex], name);
+        if (hasFile && !quiet && !cropped) path = WritePage(p, p.files[p.fileIndex], name);
         if (path.empty()) path = WritePage(p, {}, name);
         if (path.empty()) {
             failed = true;
@@ -4410,6 +4454,7 @@ static int SaveTabs(bool quiet) {
                 o.fileIndex = 0;
                 o.unsaved = false;
                 o.fileRev = o.doc.Rev();
+                o.fileCrop = o.doc.CropRev();
                 g.ownCaptures.push_back(path);
             }
         }
@@ -4490,6 +4535,7 @@ static void ShowTabMenu(int i, POINT pt) {
     const UINT image = g.kind == MediaKind::Image && g.image ? 0 : MF_GRAYED;
     HMENU menu = CreatePopupMenu();
     AppendMenuW(menu, MF_STRING | image, ID_SAVE_EDITS, L"저장\tCtrl+S");
+    AppendMenuW(menu, MF_STRING | image, ID_SAVEAS, L"다른 이름으로 저장...\tCtrl+Shift+S");
     AppendMenuW(menu, MF_STRING | image, ID_COPY, L"클립보드에 복사\tCtrl+C");
     AppendMenuW(menu, MF_STRING | (g.fileIndex >= 0 ? 0 : MF_GRAYED), ID_REVEAL, L"파일이 있는 폴더 열기");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -5134,7 +5180,7 @@ static void ShowContextMenu(POINT pt, bool tray = false, MenuPart part = MenuPar
             AppendMenuW(menu, MF_STRING, ID_OPEN, L"열기...\tCtrl+O");
             AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
             AppendMenuW(menu, MF_STRING | (g.kind == MediaKind::Image ? imageFlag : MF_GRAYED), ID_SAVE_EDITS, L"저장\tCtrl+S");
-            AppendMenuW(menu, MF_STRING | imageFlag, ID_SAVEAS, L"다른 이름으로 저장...");
+            AppendMenuW(menu, MF_STRING | imageFlag, ID_SAVEAS, L"다른 이름으로 저장...\tCtrl+Shift+S");
             AppendMenuW(menu, MF_STRING | (AnyCaptureUnsaved() ? 0 : MF_GRAYED), ID_SAVE_ALL, L"저장 안 된 캡처 모두 저장");
             AppendMenuW(menu, MF_STRING | imageFlag, ID_COPY, L"클립보드에 복사\tCtrl+C");
             AppendMenuW(menu, MF_STRING | (g.fileIndex >= 0 ? 0 : MF_GRAYED), ID_REVEAL, L"파일이 있는 폴더 열기");
@@ -5178,7 +5224,8 @@ static void ShowContextMenu(POINT pt, bool tray = false, MenuPart part = MenuPar
             g.rangeOn || !g.turns ? L"구간을 새 파일로 저장...\tCtrl+S" : L"회전한 영상을 새 파일로 저장...\tCtrl+S");
     }
     AppendMenuW(menu, MF_STRING | imageFlag, ID_COPY, L"클립보드에 복사\tCtrl+C");
-    AppendMenuW(menu, MF_STRING | imageFlag, ID_SAVEAS, L"다른 이름으로 저장...\tCtrl+S");
+    if (g.kind == MediaKind::Image) AppendMenuW(menu, MF_STRING | imageFlag, ID_SAVE_EDITS, L"저장\tCtrl+S");
+    AppendMenuW(menu, MF_STRING | imageFlag, ID_SAVEAS, L"다른 이름으로 저장...\tCtrl+Shift+S");
     AppendMenuW(menu, MF_STRING | (g.fileIndex >= 0 ? 0 : MF_GRAYED), ID_REVEAL, L"파일이 있는 폴더 열기");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING | (g.fullscreen ? MF_CHECKED : 0), ID_FULLSCREEN, L"전체 화면\tF");
@@ -6125,7 +6172,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
 
     g.dpi = GetDpiForSystem() / 96.0f;
     g.hwnd = CreateWindowExW(WS_EX_ACCEPTFILES, kMainClass, kAppName, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-        CW_USEDEFAULT, CW_USEDEFAULT, static_cast<int>(1100 * g.dpi), static_cast<int>(750 * g.dpi),
+        CW_USEDEFAULT, CW_USEDEFAULT, static_cast<int>(1160 * g.dpi), static_cast<int>(750 * g.dpi),
         nullptr, nullptr, hInst, nullptr);
     if (!g.hwnd) return 1;
     g.dpi = GetDpiForWindow(g.hwnd) / 96.0f;
