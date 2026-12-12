@@ -69,6 +69,9 @@ constexpr UINT WM_APP_TRAY = WM_APP + 6;          // notification-area icon even
 constexpr UINT kTrayId = 1;
 static const wchar_t* kRunKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 static const wchar_t* kTrayArg = L"--tray";       // start hidden in the tray (used by "start with Windows")
+static const wchar_t* kRestartArg = L"--restart";  // started again by an installer's Restart Manager (in the tray)
+static const wchar_t* kCleanupArg = L"--uninstall-cleanup";  // run by the uninstaller: remove per-user leftovers
+static const wchar_t* kCleanupUndoArg = L"--uninstall-rollback";  // the uninstall was cancelled: put them back
 constexpr UINT_PTR TIMER_GIF = 1;
 constexpr UINT_PTR TIMER_VIDEO_UI = 2;
 constexpr UINT_PTR TIMER_TOAST = 3;
@@ -222,6 +225,7 @@ struct App {
     // Capture
     Settings set;
     bool capturing = false;
+    ComPtr<IWICBitmap> pendingCapture;  // new capture waiting for the "save the previous one?" answer
     bool unsaved = false;            // showing a capture that has not been saved to a file
     int modal = 0;                   // >0 while a dialog / menu / message box is open
     std::wstring pendingOpen;        // file forwarded by a second instance
@@ -1259,6 +1263,72 @@ static void SetAutostart(bool on) {
     }
 }
 
+static bool IsTrayStart(const wchar_t* arg) {
+    return _wcsicmp(arg, kTrayArg) == 0 || _wcsicmp(arg, kRestartArg) == 0;
+}
+
+// Removes the "start with Windows" entry if it belongs to this exe (another copy may have its own).
+// Leaves a note so that UninstallRollback can restore it.
+static const wchar_t* kAutostartNote = L"AutostartRemoved";
+static void UninstallCleanup() {
+    RegDeleteKeyValueW(HKEY_CURRENT_USER, kRegKey, kAutostartNote);
+    wchar_t cmd[2048];
+    DWORD size = sizeof(cmd);
+    if (RegGetValueW(HKEY_CURRENT_USER, kRunKey, kAppName, RRF_RT_REG_SZ, nullptr, cmd, &size) != ERROR_SUCCESS) return;
+    const std::wstring own = L"\"" + ExePath() + L"\"";
+    if (_wcsnicmp(cmd, own.c_str(), own.size()) != 0) return;
+    RegWriteDword(kAutostartNote, 1);
+    SetAutostart(false);
+}
+
+static void UninstallRollback() {
+    if (!RegReadDword(kAutostartNote, 0)) return;
+    SetAutostart(true);
+    RegDeleteKeyValueW(HKEY_CURRENT_USER, kRegKey, kAutostartNote);
+}
+
+// True when running with a UAC-elevated token (false if UAC is off: there is no normal token to go back to).
+static bool IsElevated() {
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
+    TOKEN_ELEVATION_TYPE type = TokenElevationTypeDefault;
+    DWORD size = 0;
+    const bool ok = GetTokenInformation(token, TokenElevationType, &type, sizeof(type), &size) != FALSE;
+    CloseHandle(token);
+    return ok && type == TokenElevationTypeFull;
+}
+
+// Starts this exe in the tray as a child of Explorer, i.e. with the user's normal rights.
+static bool RelaunchAsShellUser() {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(GetShellWindow(), &pid);
+    HANDLE shell = pid ? OpenProcess(PROCESS_CREATE_PROCESS, FALSE, pid) : nullptr;
+    if (!shell) return false;
+    SIZE_T size = 0;
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
+    std::vector<BYTE> buf(size);
+    auto* attrs = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(buf.data());
+    bool ok = false;
+    if (InitializeProcThreadAttributeList(attrs, 1, 0, &size)) {
+        STARTUPINFOEXW si{};
+        si.StartupInfo.cb = sizeof(si);
+        si.lpAttributeList = attrs;
+        PROCESS_INFORMATION pi{};
+        const std::wstring exe = ExePath();
+        std::wstring cmd = L"\"" + exe + L"\" " + kTrayArg;
+        ok = UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_PARENT_PROCESS, &shell, sizeof(shell), nullptr, nullptr) &&
+             CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, FALSE, EXTENDED_STARTUPINFO_PRESENT, nullptr, nullptr,
+                 &si.StartupInfo, &pi);
+        if (ok) {
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+        DeleteProcThreadAttributeList(attrs);
+    }
+    CloseHandle(shell);
+    return ok;
+}
+
 // ---------------------------------------------------------------------------
 // Toast notification (bottom of the window)
 // ---------------------------------------------------------------------------
@@ -1678,6 +1748,19 @@ static bool ResolveUnsaved() {
     return true;
 }
 
+// The session is ending or an installer closes us: there is no time for questions, so keep an unsaved
+// capture by writing it to the capture folder (or the default one if that fails).
+// Returns false if something could not be saved.
+static bool SaveUnsavedQuietly() {
+    auto save = [](IWICBitmap* bmp) {
+        return SUCCEEDED(SaveImageFile(bmp, NewCapturePath())) ||
+               SUCCEEDED(SaveImageFile(bmp, NewTimestampPath(DefaultCaptureFolder(), L".png")));
+    };
+    if (g.unsaved && g.image && save(g.image.Get())) g.unsaved = false;
+    if (g.pendingCapture && save(g.pendingCapture.Get())) g.pendingCapture.Reset();
+    return !(g.unsaved && g.image) && !g.pendingCapture;
+}
+
 static void HandleCaptureResult(capture::Image& img) {
     if (recorder::Active()) {
         // The window stays hidden while recording: always save to the capture folder (no prompts on top
@@ -1692,14 +1775,17 @@ static void HandleCaptureResult(capture::Image& img) {
         g.recNotes += saved ? L"\n녹화 중 캡처 저장: " + path : L"\n녹화 중 캡처를 저장하지 못했습니다: " + path;
         return;
     }
-    if (!ResolveUnsaved()) {  // the previous capture is about to be replaced
-        ShowToast(L"저장하지 않은 이전 캡처를 유지하고, 새 캡처는 취소했습니다.");
-        return;
-    }
     ComPtr<IWICBitmap> bmp;
     if (FAILED(g.wic->CreateBitmapFromMemory(img.width, img.height, GUID_WICPixelFormat32bppPBGRA, img.width * 4,
             static_cast<UINT>(img.pixels.size() * 4), reinterpret_cast<BYTE*>(img.pixels.data()), &bmp))) {
         ShowToast(L"캡처 이미지를 만들지 못했습니다.");
+        return;
+    }
+    g.pendingCapture = bmp;
+    const bool replace = ResolveUnsaved();  // the previous capture is about to be replaced
+    g.pendingCapture.Reset();
+    if (!replace) {
+        ShowToast(L"저장하지 않은 이전 캡처를 유지하고, 새 캡처는 취소했습니다.");
         return;
     }
     std::wstring msg = std::to_wstring(img.width) + L" × " + std::to_wstring(img.height) + L" 캡처";
@@ -2409,19 +2495,37 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         DestroyWindow(hwnd);
         return 0;
     case WM_QUERYENDSESSION:
+        // Ask Windows to wait while WM_ENDSESSION finishes the files.
+        if (recorder::Active()) ShutdownBlockReasonCreate(hwnd, L"화면 녹화를 저장하고 있습니다.");
+        else if (g.unsaved) ShutdownBlockReasonCreate(hwnd, L"캡처를 저장하고 있습니다.");
+        // Only an installer's Restart Manager should start us again (quietly, in the tray). Registering this
+        // all the time would also reopen the app at the next sign-in if "restart apps" is on in Windows.
+        if (lParam & ENDSESSION_CLOSEAPP) {
+            if (!SaveUnsavedQuietly()) {  // refuse: the installer reports us as in use and nothing is lost
+                ShutdownBlockReasonDestroy(hwnd);
+                return FALSE;
+            }
+            RegisterApplicationRestart(kRestartArg, RESTART_NO_CRASH | RESTART_NO_HANG | RESTART_NO_REBOOT);
+        }
         return TRUE;
     case WM_ENDSESSION:
         // Log-off / shutdown, or an installer's Restart Manager closing us for an upgrade/uninstall
-        // (ENDSESSION_CLOSEAPP): finish a recording and leave without prompts.
+        // (ENDSESSION_CLOSEAPP): finish a recording, keep an unsaved capture and leave without prompts.
         if (wParam) {
-            if (recorder::Active()) {
-                recorder::Stop();
+            const bool recording = recorder::Active();
+            if (recording) recorder::Stop();  // let the encoder finish while the capture is written
+            SaveUnsavedQuietly();
+            if (recording) {
                 recorder::Result r;
                 recorder::Finish(r);
             }
             TrayRemove();
             UnregisterCaptureHotkeys();
+            ShutdownBlockReasonDestroy(hwnd);
             if (lParam & ENDSESSION_CLOSEAPP) DestroyWindow(hwnd);
+        } else {  // cancelled: keep running
+            ShutdownBlockReasonDestroy(hwnd);
+            UnregisterApplicationRestart();
         }
         return 0;
     case WM_APP_TRAY:
@@ -2456,6 +2560,23 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
+    {
+        int n = 0;
+        LPWSTR* args = CommandLineToArgvW(GetCommandLineW(), &n);
+        const std::wstring arg = args && n > 1 ? args[1] : L"";
+        if (args) LocalFree(args);
+        if (_wcsicmp(arg.c_str(), kCleanupArg) == 0) {
+            UninstallCleanup();
+            return 0;
+        }
+        if (_wcsicmp(arg.c_str(), kCleanupUndoArg) == 0) {
+            UninstallRollback();
+            return 0;
+        }
+        // An elevated installer may restart us elevated, which would block drag & drop from Explorer.
+        if (_wcsicmp(arg.c_str(), kRestartArg) == 0 && IsElevated() && RelaunchAsShellUser()) return 0;
+    }
+
     // Single instance: the capture hotkeys can only belong to one process, so a second launch
     // hands its file to the running window and exits.
     HANDLE instanceMutex = CreateMutexW(nullptr, FALSE, L"Local\\BeetleView.SingleInstance");
@@ -2468,7 +2589,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
         if (existing) {
             int n = 0;
             LPWSTR* args = CommandLineToArgvW(GetCommandLineW(), &n);
-            const bool trayOnly = args && n > 1 && _wcsicmp(args[1], kTrayArg) == 0;
+            const bool trayOnly = args && n > 1 && IsTrayStart(args[1]);
             if (args && n > 1 && args[1][0] != L'\0' && !trayOnly) {
                 std::error_code ec;
                 std::wstring full = fs::absolute(fs::path(args[1]), ec).wstring();
@@ -2538,10 +2659,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
 
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-    const bool startInTray = argv && argc > 1 && _wcsicmp(argv[1], kTrayArg) == 0;
-
-    // After an upgrade closes us, Restart Manager starts the new version again (quietly, in the tray).
-    RegisterApplicationRestart(kTrayArg, RESTART_NO_CRASH | RESTART_NO_HANG | RESTART_NO_REBOOT);
+    const bool startInTray = argv && argc > 1 && IsTrayStart(argv[1]);
 
     TrayAdd();
     if (!startInTray || !g.trayAdded) {
