@@ -7,7 +7,11 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 add_executable(BeetleView WIN32
     src/main.cpp src/capture.cpp src/capture.h src/recorder.cpp src/recorder.h src/annotate.cpp src/annotate.h src/version.h src/beetleview.rc)
 
-target_compile_definitions(BeetleView PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_compile_definitions(BeetleView PRIVATE UNICODE _UNICODE)
+
+# The .rc names the icon without a path, and the generators don't see that it uses the file.
+target_include_directories(BeetleView PRIVATE assets)
+set_source_files_properties(src/beetleview.rc PROPERTIES OBJECT_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/assets/beetleview.ico)
 
 if(MSVC)
     target_compile_options(BeetleView PRIVATE /utf-8 /W4 /permissive-)

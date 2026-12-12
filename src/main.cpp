@@ -1270,6 +1270,19 @@ static HICON LoadAppIcon(int px) {
     return static_cast<HICON>(LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1), IMAGE_ICON, px, px, LR_DEFAULTCOLOR));
 }
 
+// Title bar / Alt+Tab icons at the sizes of the monitor the window is on.
+static void UpdateWindowIcons() {
+    static HICON icons[2] = {};
+    const UINT dpi = GetDpiForWindow(g.hwnd);
+    for (int big = 0; big < 2; ++big) {
+        HICON icon = LoadAppIcon(GetSystemMetricsForDpi(big ? SM_CXICON : SM_CXSMICON, dpi));
+        if (!icon) continue;  // keep the current one
+        SendMessageW(g.hwnd, WM_SETICON, big ? ICON_BIG : ICON_SMALL, reinterpret_cast<LPARAM>(icon));
+        if (icons[big]) DestroyIcon(icons[big]);
+        icons[big] = icon;
+    }
+}
+
 // Small icon for the DPI of the monitor the taskbar is on.
 static HICON LoadTrayIcon() {
     HWND bar = FindWindowW(L"Shell_TrayWnd", nullptr);
@@ -3158,6 +3171,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
     case WM_DPICHANGED: {
         g.dpi = HIWORD(wParam) / 96.0f;
         CreateFonts();
+        UpdateWindowIcons();
         auto* r = reinterpret_cast<RECT*>(lParam);
         SetWindowPos(hwnd, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
         return 0;
@@ -3585,10 +3599,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     wc.lpfnWndProc = MainWndProc;
     wc.hInstance = hInst;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.hIcon = LoadIconW(hInst, MAKEINTRESOURCEW(1));
-    if (!wc.hIcon) wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
-    wc.hIconSm = static_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON),
-        GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR));
+    wc.hIcon = LoadIconW(hInst, MAKEINTRESOURCEW(1));  // until UpdateWindowIcons
     wc.lpszClassName = kMainClass;
     RegisterClassExW(&wc);
 
@@ -3607,6 +3618,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
         nullptr, nullptr, hInst, nullptr);
     if (!g.hwnd) return 1;
     g.dpi = GetDpiForWindow(g.hwnd) / 96.0f;
+    UpdateWindowIcons();
     ImmAssociateContext(g.hwnd, nullptr);  // letter shortcuts must work in Hangul mode too
     CreateFonts();
     LoadSettings();

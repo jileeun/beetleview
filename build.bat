@@ -22,7 +22,7 @@ if not exist build mkdir build
 set "OPT=/O2 /DNDEBUG"
 if /i "%~1"=="debug" set "OPT=/Od /Zi /D_DEBUG"
 
-rc /nologo /fo build\beetleview.res src\beetleview.rc
+rc /nologo /i assets /fo build\beetleview.res src\beetleview.rc
 if errorlevel 1 exit /b 1
 
 cl /nologo /std:c++17 /EHsc /W4 /permissive- /utf-8 %OPT% ^
