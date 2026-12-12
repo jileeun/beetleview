@@ -2,7 +2,7 @@
 
 <img src="assets/beetleview.png" width="96" alt="BeetleView 아이콘">
 
-**현재 버전: 0.10.1** · 변경 내역은 [CHANGELOG.md](CHANGELOG.md)
+**현재 버전: 0.11.1** · 변경 내역은 [CHANGELOG.md](CHANGELOG.md)
 
 Windows용 가벼운 미디어 뷰어 + 화면 캡처 도구입니다. C++로 작성했고, 외부 라이브러리 없이 Windows 기본 API(Win32, Direct2D, WIC, Media Foundation)만 사용합니다.
 
@@ -157,6 +157,7 @@ src/main.cpp      창, 렌더링, 이미지/GIF/동영상 로더, 메뉴, 설정
 src/capture.*     화면 캡처 (화면 grab, 선택 오버레이, 돋보기)
 src/annotate.*    이미지 편집 (도형·글씨·모자이크 항목, 실행 취소, 그리기)
 src/recorder.*    화면 녹화 (MP4/GIF 인코딩 스레드, 카운트다운, 테두리, 컨트롤 바)
+src/theme.h       화면 색 모음 (아이보리 · 샴페인 · 고사리 초록 · 골드)
 src/version.h     버전 번호 (기능/변경마다 올림)
 src/beetleview.rc exe 버전 정보 리소스
 assets/           앱 아이콘 (make_icon.py로 생성, Pillow 필요 → beetleview.ico, beetleview.png)

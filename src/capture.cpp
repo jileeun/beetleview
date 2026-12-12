@@ -10,6 +10,7 @@
 
 #include "capture.h"
 #include "recorder.h"
+#include "theme.h"
 
 #include <windowsx.h>
 #include <dwmapi.h>
@@ -29,7 +30,8 @@ namespace capture {
 namespace {
 
 const wchar_t* kOverlayClass = L"BeetleViewCaptureOverlay";
-const COLORREF kAccent = RGB(63, 185, 80);
+using theme::Gdi;
+const COLORREF kAccent = Gdi(theme::kGold);
 const COLORREF kRed = RGB(235, 60, 60);
 
 // ---------------------------------------------------------------------------
@@ -454,10 +456,10 @@ void DrawLabel(Overlay& o, HDC dc, int x, int y, const std::wstring& s, bool cen
     x = std::clamp(x, 0, std::max(0, o.screen.w - w));
     y = std::clamp(y, 0, std::max(0, o.screen.h - h));
     RECT box{ x, y, x + w, y + h };
-    HBRUSH bg = CreateSolidBrush(RGB(24, 24, 24));
+    HBRUSH bg = CreateSolidBrush(Gdi(theme::kPearl));
     FillRect(dc, &box, bg);
     DeleteObject(bg);
-    SetTextColor(dc, RGB(240, 240, 240));
+    SetTextColor(dc, Gdi(theme::kInk));
     TextOutW(dc, x + padX, y + padY, s.c_str(), static_cast<int>(s.size()));
 }
 
@@ -508,7 +510,7 @@ void DrawMagnifier(Overlay& o, HDC dc) {
 
     // Info: position and colour under cursor
     RECT info{ x - 1, y + mag + 1, x + mag + 1, y + mag + infoH };
-    HBRUSH bg = CreateSolidBrush(RGB(24, 24, 24));
+    HBRUSH bg = CreateSolidBrush(Gdi(theme::kPearl));
     FillRect(dc, &info, bg);
     DeleteObject(bg);
     POINT sp = o.ToScreen(o.cur);
@@ -520,7 +522,7 @@ void DrawMagnifier(Overlay& o, HDC dc) {
     swprintf_s(l1, L"X %ld   Y %ld", sp.x, sp.y);
     swprintf_s(l2, L"RGB %d,%d,%d", r, g, b);
     swprintf_s(l3, L"#%02X%02X%02X", r, g, b);
-    SetTextColor(dc, RGB(240, 240, 240));
+    SetTextColor(dc, Gdi(theme::kInk));
     int lh = infoH / 3;
     TextOutW(dc, x + static_cast<int>(6 * o.dpi), info.top + static_cast<int>(3 * o.dpi), l1, static_cast<int>(wcslen(l1)));
     TextOutW(dc, x + static_cast<int>(6 * o.dpi), info.top + lh, l2, static_cast<int>(wcslen(l2)));
@@ -548,17 +550,17 @@ void DrawAdjustUi(Overlay& o, HDC dc) {
     DeleteObject(red);
 
     if (o.grab != HIT_NONE) return;  // out of the way while dragging
-    HBRUSH bg = CreateSolidBrush(RGB(24, 24, 24));
+    HBRUSH bg = CreateSolidBrush(Gdi(theme::kPearl));
     FillRect(dc, &o.toolbar, bg);
     DeleteObject(bg);
-    DrawFrame(dc, o.toolbar, RGB(90, 90, 90), 1);
+    DrawFrame(dc, o.toolbar, Gdi(theme::kGold), 1);
     for (int i = 0; i < kButtonCount; ++i) {
         const bool on = o.Enabled(i);
-        const COLORREF c = !on ? RGB(34, 34, 34) : o.hotButton == i ? (kButtons[i].cancel ? RGB(120, 50, 50) : RGB(46, 125, 60)) : RGB(56, 56, 56);
+        const COLORREF c = !on ? Gdi(theme::kPanel) : o.hotButton == i ? Gdi(kButtons[i].cancel ? theme::kError : theme::kFern) : Gdi(theme::kButton);
         HBRUSH b = CreateSolidBrush(c);
         FillRect(dc, &o.buttons[i], b);
         DeleteObject(b);
-        SetTextColor(dc, on ? RGB(240, 240, 240) : RGB(110, 110, 110));
+        SetTextColor(dc, Gdi(!on ? theme::kDisabled : o.hotButton == i ? theme::kPearl : theme::kInk));
         RECT r = o.buttons[i];
         DrawTextW(dc, kButtons[i].text, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
