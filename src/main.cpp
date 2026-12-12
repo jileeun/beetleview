@@ -260,7 +260,9 @@ struct App {
     double rangeA = 0, rangeB = 0;   // seconds
     int rangeDrag = 0;               // RANGE_... part being dragged
     double rangeGrab = 0, rangeA0 = 0, rangeB0 = 0;  // where the drag started
-    bool rangeWasPlaying = false;
+    bool rangeWasPlaying = false, rangeMoved = false;
+    double rangeAt = 0;              // position before the drag
+    bool rangeFree = false;          // the user went past the end: play on instead of jumping back
     double rangeSeek = -1;           // position to show as soon as the engine has finished the last seek
     // Text on top of the video, which covers what the main window draws
     HWND noticeWnd = nullptr;
@@ -880,7 +882,10 @@ static void TogglePlay() {
         Invalidate();
     } else if (g.kind == MediaKind::Video && g.engine) {
         if (g.engine->IsPaused() || g.engine->IsEnded()) {
-            if (g.engine->IsEnded()) g.engine->SetCurrentTime(g.rangeOn ? g.rangeA : 0);
+            if (g.engine->IsEnded()) {
+                g.engine->SetCurrentTime(g.rangeOn ? g.rangeA : 0);
+                g.rangeFree = false;
+            }
             g.engine->Play();
         } else {
             g.engine->Pause();
@@ -894,7 +899,9 @@ static void SeekBy(double delta) {
     double dur = g.engine->GetDuration();
     double t = g.engine->GetCurrentTime() + delta;
     if (std::isfinite(dur)) t = std::min(t, dur);
-    g.engine->SetCurrentTime(std::max(0.0, t));
+    t = std::max(0.0, t);
+    g.engine->SetCurrentTime(t);
+    g.rangeFree = g.rangeOn && t >= g.rangeB;
     Invalidate();
 }
 
@@ -927,6 +934,7 @@ static void SetRange(double a, double b) {
     g.rangeA = a;
     g.rangeB = b;
     g.rangeOn = true;
+    g.rangeFree = false;
     SetTimer(g.hwnd, TIMER_RANGE, 10, nullptr);
     Invalidate();
 }
@@ -978,7 +986,8 @@ static void OnRangeTimer() {
     if (!g.rangeOn || !g.engine || !g.videoReady) return;
     if (g.rangeSeek >= 0) return RangePreview(g.rangeSeek);
     if (g.rangeDrag || g.seeking || g.engine->IsPaused() || g.engine->IsSeeking()) return;
-    if (g.engine->IsEnded() || g.engine->GetCurrentTime() >= g.rangeB) {
+    if (g.engine->IsEnded() || (!g.rangeFree && g.engine->GetCurrentTime() >= g.rangeB)) {
+        g.rangeFree = false;
         const bool ended = g.engine->IsEnded() != FALSE;
         g.engine->SetCurrentTime(g.rangeA);
         if (ended) g.engine->Play();
@@ -1018,6 +1027,8 @@ static void RangeDown(int x, int part) {
     g.rangeGrab = TimeAtX(x);
     g.rangeA0 = g.rangeA;
     g.rangeB0 = g.rangeB;
+    g.rangeMoved = false;
+    g.rangeAt = g.engine->GetCurrentTime();
     g.rangeWasPlaying = !g.engine->IsPaused() && !g.engine->IsEnded();
     g.engine->Pause();
     SetCapture(g.hwnd);
@@ -1026,6 +1037,8 @@ static void RangeDown(int x, int part) {
 
 static void RangeMove(int x) {
     const double len = VideoLength(), d = TimeAtX(x) - g.rangeGrab;
+    if (d == 0 && !g.rangeMoved) return;  // Windows also reports moves that are none
+    g.rangeMoved = true;
     if (g.rangeDrag == RANGE_START) {
         g.rangeA = std::clamp(g.rangeA0 + d, 0.0, std::max(0.0, g.rangeB - kMinRange));
     } else if (g.rangeDrag == RANGE_END) {
@@ -1046,10 +1059,20 @@ static void RangeUp(bool keep) {
         g.rangeA = g.rangeA0;
         g.rangeB = g.rangeB0;
     }
-    if (g.rangeWasPlaying && g.engine) {
-        g.rangeSeek = -1;
-        g.engine->SetCurrentTime(g.rangeA);
-        g.engine->Play();
+    if (g.engine) {
+        if (g.rangeA == g.rangeA0 && g.rangeB == g.rangeB0) {  // cancelled or just a click: back to where it was
+            if (g.rangeMoved) {
+                g.rangeSeek = -1;
+                g.engine->SetCurrentTime(g.rangeAt);
+            }
+        } else {
+            g.rangeFree = false;
+            if (g.rangeWasPlaying) {
+                g.rangeSeek = -1;
+                g.engine->SetCurrentTime(g.rangeA);
+            }
+        }
+        if (g.rangeWasPlaying && IsWindowVisible(g.hwnd)) g.engine->Play();
     }
     Invalidate();
 }
@@ -1074,6 +1097,7 @@ static void SeekToX(int x) {
     TrackRange(x0, x1);
     double r = std::clamp((x - x0) / (x1 - x0), 0.0f, 1.0f);
     g.engine->SetCurrentTime(r * dur);
+    g.rangeFree = g.rangeOn && r * dur >= g.rangeB;
     Invalidate();
 }
 
@@ -4366,6 +4390,11 @@ static void ShowMainWindow() {
 
 // Hides the window to the tray (close button). Playback stops so nothing keeps making sound.
 static void HideToTray() {
+    if (g.rangeDrag) {
+        g.rangeWasPlaying = false;
+        RangeUp(false);
+        ReleaseCapture();
+    }
     if (g.kind == MediaKind::Video && g.engine && !g.engine->IsPaused()) g.engine->Pause();
     if (g.kind == MediaKind::Gif && !g.gifPaused) TogglePlay();
     if (g.fullscreen) ToggleFullscreen();
@@ -4867,6 +4896,8 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         }
         if (!InMediaBar(GET_Y_LPARAM(lParam))) ToggleFullscreen();
         else if (InTurnButton(GET_X_LPARAM(lParam))) Turn(1);
+        else if (const int part = RangeHit(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam))) RangeDown(GET_X_LPARAM(lParam), part);
+        else if (InRangeButton(GET_X_LPARAM(lParam))) ToggleRange();
         return 0;
     case WM_APP_VIDEO_CLICK:
         if (GetTickCount64() - g.helpClickAt < GetDoubleClickTime()) return 0;  // second half of a double click on the help
@@ -5008,7 +5039,10 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         case MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA:
             g.videoReady = true;
             g.engine->GetNativeVideoSize(&g.vidW, &g.vidH);
-            if (g.resumeAt >= 0) g.engine->SetCurrentTime(g.resumeAt);
+            if (g.resumeAt >= 0) {
+                g.engine->SetCurrentTime(g.resumeAt);
+                g.rangeFree = g.rangeOn && g.resumeAt >= g.rangeB;
+            }
             g.resumeAt = -1;
             LayoutVideo();
             Invalidate();
