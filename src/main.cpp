@@ -239,6 +239,7 @@ struct App {
 
     // Editing (annotations stay visible after leaving edit mode)
     annotate::Doc doc;
+    annotate::Pixels pixels;         // of `image`, for the mosaic
     bool edit = false;
     unsigned fileRev = 0;            // doc revision that the file on screen contains
     int nudgeItem = -1;
@@ -817,6 +818,7 @@ static void CloseMedia() {
 
     g.bitmap.Reset();
     g.image.Reset();
+    g.pixels.SetImage(nullptr);
     g.gifDecoder.Reset();
     g.gifStream.Reset();
     g.gifData.clear();
@@ -1054,7 +1056,7 @@ static const wchar_t* kHelpText =
     L"화면 캡처  PrtSc 전체 · Alt+PrtSc 활성 창 · Shift+PrtSc 영역\n"
     L"화면 녹화  Ctrl+R 영역 녹화  ·  녹화 중: F9 중지 · Shift+F9 일시정지\n"
     L"창을 닫아도 트레이에 남아 캡처 단축키 동작  ·  종료  트레이 아이콘 우클릭 → 종료\n"
-    L"이미지 편집  E  (도형 · 화살표 · 형광펜 · 글씨 · 번호)\n"
+    L"이미지 편집  E  (도형 · 화살표 · 형광펜 · 글씨 · 번호 · 모자이크)\n"
     L"클립보드 복사  Ctrl+C  ·  저장  Ctrl+S  ·  처음 화면  Ctrl+N  ·  메뉴  우클릭\n"
     L"도움말  F1";
 
@@ -1909,7 +1911,7 @@ static void ShowUnsavedImage(const ComPtr<IWICBitmap>& bmp) {
 }
 
 // ---------------------------------------------------------------------------
-// Image editing: shapes, text and numbers on top of the image (model and drawing: annotate.cpp)
+// Image editing: shapes, text, numbers and mosaic on top of the image (model and drawing: annotate.cpp)
 // ---------------------------------------------------------------------------
 using annotate::Tool;
 
@@ -1917,7 +1919,7 @@ static const uint32_t kEditColors[] = { 0xE53935, 0xFFC107, 0x43A047, 0x1E88E5, 
 constexpr int kEditColorCount = static_cast<int>(ARRAYSIZE(kEditColors));
 constexpr int kEditSizeCount = 3;
 
-// Toolbar buttons: tools are 0..8, then these.
+// Toolbar buttons: tools are 0..9, then these.
 enum : int { EB_COLOR = 20, EB_SIZE = 40, EB_UNDO = 50, EB_REDO, EB_DELETE, EB_COPY, EB_SAVE, EB_CLOSE };
 
 struct EditButton {
@@ -1927,8 +1929,8 @@ struct EditButton {
 
 // Lays the buttons out left to right, wrapping in narrow windows. Returns the height of the bar.
 static int LayoutEditBar(std::vector<EditButton>* out) {
-    static const int groups[][10] = {
-        { 0, 1, 2, 3, 4, 5, 6, 7, 8, -1 },
+    static const int groups[][annotate::kToolCount + 1] = {
+        { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, -1 },
         { EB_COLOR, EB_COLOR + 1, EB_COLOR + 2, EB_COLOR + 3, EB_COLOR + 4, EB_COLOR + 5, -1 },
         { EB_SIZE, EB_SIZE + 1, EB_SIZE + 2, -1 },
         { EB_UNDO, EB_REDO, EB_DELETE, -1 },
@@ -1961,7 +1963,10 @@ static int EditButtonAt(int x, int y) {
     return -1;
 }
 
-static annotate::Gfx EditGfx() { return { g.d2d.Get(), g.dwrite.Get() }; }
+static annotate::Gfx EditGfx() {
+    g.pixels.SetImage(g.image.Get());
+    return { g.d2d.Get(), g.dwrite.Get(), &g.pixels };
+}
 
 static D2D1_POINT_2F ToImage(int x, int y, bool clamp) {
     D2D1_POINT_2F p{ (x - g.offX) / g.scale, (y - g.offY) / g.scale };
@@ -1974,8 +1979,9 @@ static D2D1_POINT_2F ToImage(int x, int y, bool clamp) {
 
 // Size in image pixels. Photos shown scaled down get proportionally bigger strokes, so they look the same on screen.
 static float EditSizeFor(Tool t) {
-    static const float stroke[] = { 2.5f, 4.5f, 8 }, marker[] = { 12, 20, 32 }, text[] = { 18, 28, 44 }, number[] = { 24, 34, 50 };
-    const float* s = t == Tool::Marker ? marker : t == Tool::Text ? text : t == Tool::Number ? number : stroke;
+    static const float stroke[] = { 2.5f, 4.5f, 8 }, marker[] = { 12, 20, 32 }, text[] = { 18, 28, 44 }, number[] = { 24, 34, 50 }, mosaic[] = { 10, 16, 28 };
+    const float* s = t == Tool::Marker ? marker : t == Tool::Text ? text : t == Tool::Number ? number
+                   : t == Tool::Mosaic ? mosaic : stroke;
     return s[g.set.editSize] * g.dpi / std::min(1.0f, g.scale);
 }
 
@@ -2196,7 +2202,7 @@ static void ApplyStyle(bool color) {
         if (color) g.textDraft.color = c;
         else g.textDraft.size = EditSizeFor(Tool::Text);
         LayoutTextEdit();
-    } else if (ValidSelection()) {
+    } else if (ValidSelection() && !(color && g.doc.Items()[g.selItem].type == Tool::Mosaic)) {  // a mosaic has no colour
         annotate::Item& it = g.doc.Change()[g.selItem];
         if (color) it.color = c;
         else it.size = EditSizeFor(it.type);
@@ -2308,7 +2314,7 @@ static bool EditDown(int x, int y, bool dbl) {
 static D2D1_POINT_2F Constrain(Tool t, D2D1_POINT_2F a, D2D1_POINT_2F b) {
     if (GetKeyState(VK_SHIFT) >= 0) return b;
     const float dx = b.x - a.x, dy = b.y - a.y;
-    if (t == Tool::Rect || t == Tool::Ellipse) {
+    if (t == Tool::Rect || t == Tool::Ellipse || t == Tool::Mosaic) {
         const float d = std::max(std::fabs(dx), std::fabs(dy));
         return { a.x + std::copysign(d, dx), a.y + std::copysign(d, dy) };
     }
@@ -2448,7 +2454,7 @@ static void DrawAnnotations() {
 }
 
 static std::wstring EditButtonName(int id) {
-    static const wchar_t* tools[] = { L"선택 · 이동", L"사각형", L"원", L"화살표", L"선", L"펜", L"형광펜", L"글씨", L"번호" };
+    static const wchar_t* tools[] = { L"선택 · 이동", L"사각형", L"원", L"화살표", L"선", L"펜", L"형광펜", L"글씨", L"번호", L"모자이크" };
     static const wchar_t* colors[] = { L"빨강", L"노랑", L"초록", L"파랑", L"검정", L"하양" };
     static const wchar_t* sizes[] = { L"가늘게 · 작게", L"보통", L"굵게 · 크게" };
     if (id >= 0 && id < annotate::kToolCount) return tools[id];
@@ -2518,8 +2524,17 @@ static void DrawEditBar() {
                 break;
             }
             case Tool::Number: it.number = 1; it.size = 19 * u; it.pts = { { cx, cy } }; break;
+            case Tool::Mosaic: break;
             }
             if (it.type == Tool::Select) DrawLabel(L"\xE8B0", g.fontIcon.Get(), r, D2D1::ColorF(ink));
+            else if (it.type == Tool::Mosaic) {  // blocks in different greys
+                static const uint32_t grey[] = { 0xF0F0F0, 0x808080, 0xC0C0C0, 0x909090, 0xD8D8D8, 0x686868, 0xB0B0B0, 0x787878, 0xF0F0F0 };
+                const float c = std::round(5.5f * u), x0 = std::round(cx - c * 1.5f), y0 = std::round(cy - c * 1.5f);
+                for (int i = 0; i < 9; ++i) {
+                    const float x = x0 + (i % 3) * c, y = y0 + (i / 3) * c;
+                    FillBox(D2D1::RectF(x, y, x + c, y + c), D2D1::ColorF(grey[i]));
+                }
+            }
             else annotate::Draw(EditGfx(), g.rt.Get(), g.brush.Get(), it);
         } else {
             const wchar_t* glyph = b.id == EB_UNDO ? L"\xE7A7" : b.id == EB_REDO ? L"\xE7A6" : b.id == EB_DELETE ? L"\xE74D"
@@ -2898,7 +2913,7 @@ static void ShowContextMenu(POINT pt, bool tray = false) {
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(recOpt), L"녹화 옵션");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING | (g.edit ? MF_CHECKED : 0) | (g.kind == MediaKind::Image ? imageFlag : MF_GRAYED), ID_EDIT,
-        L"이미지 편집 (도형 · 글씨)\tE");
+        L"이미지 편집 (도형 · 글씨 · 모자이크)\tE");
     AppendMenuW(menu, MF_STRING | imageFlag, ID_COPY, L"클립보드에 복사\tCtrl+C");
     AppendMenuW(menu, MF_STRING | imageFlag, ID_SAVEAS, L"다른 이름으로 저장...\tCtrl+S");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
