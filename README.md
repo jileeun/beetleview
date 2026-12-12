@@ -2,7 +2,7 @@
 
 <img src="assets/beetleview.png" width="96" alt="BeetleView 아이콘">
 
-**현재 버전: 0.15.1** · 변경 내역은 [CHANGELOG.md](CHANGELOG.md)
+**현재 버전: 0.16.0** · 변경 내역은 [CHANGELOG.md](CHANGELOG.md)
 
 Windows용 가벼운 미디어 뷰어 + 화면 캡처 도구입니다. C++로 작성했고, 외부 라이브러리 없이 Windows 기본 API(Win32, Direct2D, WIC, Media Foundation)만 사용합니다.
 
@@ -80,8 +80,8 @@ Windows용 가벼운 미디어 뷰어 + 화면 캡처 도구입니다. C++로 �
 | 전체 화면 | `F`, `F11`, `Alt+Enter`, 더블클릭 (`Esc`로 나가기) |
 | 처음 화면으로 | `Ctrl+N` |
 | 클립보드에 복사 / 다른 이름으로 저장 | `Ctrl+C` / `Ctrl+S` |
-| 메뉴 (캡처, 옵션, 저장, 정보) | 우클릭 |
-| 도움말 | `F1` |
+| 메뉴 (캡처, 옵션, 저장, 정보) | 우클릭, 위쪽 막대의 메뉴 버튼 |
+| 도움말 | `F1`, 위쪽 막대의 도움말 버튼 |
 
 ### 이미지 편집
 
