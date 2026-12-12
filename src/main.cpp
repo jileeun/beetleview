@@ -25,7 +25,9 @@
 #include <dwmapi.h>
 #include <shlobj.h>
 #include <knownfolders.h>
+#include <imm.h>
 
+#include "annotate.h"
 #include "capture.h"
 #include "recorder.h"
 #include "version.h"
@@ -50,6 +52,7 @@
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "advapi32.lib")
+#pragma comment(lib, "imm32.lib")
 
 using Microsoft::WRL::ComPtr;
 namespace fs = std::filesystem;
@@ -66,6 +69,7 @@ constexpr UINT WM_APP_VIDEO_DBLCLK = WM_APP + 3;
 constexpr UINT WM_APP_OPEN_PENDING = WM_APP + 4;  // open g.pendingOpen (forwarded by another instance)
 constexpr UINT WM_APP_REC_DONE = WM_APP + 5;      // the screen recorder finished (call recorder::Finish)
 constexpr UINT WM_APP_TRAY = WM_APP + 6;          // notification-area icon events
+constexpr UINT WM_APP_TEXT_END = WM_APP + 7;      // finish the text being typed: wParam = keep it, lParam = its edit control
 constexpr UINT kTrayId = 1;
 static const wchar_t* kRunKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 static const wchar_t* kStartupApprovedKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
@@ -77,6 +81,7 @@ constexpr UINT_PTR TIMER_GIF = 1;
 constexpr UINT_PTR TIMER_VIDEO_UI = 2;
 constexpr UINT_PTR TIMER_TOAST = 3;
 constexpr UINT_PTR TIMER_TRAY = 5;      // retry adding the tray icon (Explorer may still be starting at sign-in)
+constexpr UINT_PTR TIMER_OPEN = 8;      // retry WM_APP_OPEN_PENDING, likewise
 constexpr UINT_PTR TIMER_CLOSE = 6;     // retry WM_CLOSE once a menu / dialog / capture has closed
 constexpr int kTrayRetries = 60;        // x 2 s
 constexpr UINT_PTR TIMER_REC_DONE = 4;  // retry WM_APP_REC_DONE once a menu / dialog / capture has closed
@@ -91,6 +96,7 @@ enum : UINT {
     ID_REC_FULL, ID_REC_REGION, ID_REC_WINDOW, ID_REC_FIXED, ID_REC_STOP, ID_REC_PAUSE,
     ID_REC_MP4, ID_REC_GIF, ID_REC_CURSOR, ID_REC_CLICKS, ID_REC_COUNTDOWN, ID_REC_OPEN_FOLDER, ID_REC_CHANGE_FOLDER,
     ID_TRAY_SHOW, ID_EXIT, ID_OPT_TRAY_CLOSE, ID_OPT_AUTOSTART,
+    ID_EDIT, ID_OPT_EDIT, ID_SAVE_EDITS,
     ID_DELAY_BASE = 200,   // + index into kDelays
     ID_FIXED_BASE = 220,   // + index into kFixedSizes
     ID_FPS_BASE = 240,     // + index into kFps
@@ -119,6 +125,9 @@ struct Settings {
     std::wstring recordFolder;
     // Tray
     bool trayOnClose = true;         // the close button hides to the tray instead of quitting
+    bool editAfterCapture = true;    // open the editing tools on a new capture
+    int editColor = 0;               // index into kEditColors
+    int editSize = 1;                // 0..2
     bool trayHintShown = false;      // "still running in the tray" balloon was shown once
 };
 
@@ -162,6 +171,8 @@ private:
 // ---------------------------------------------------------------------------
 // Application state
 // ---------------------------------------------------------------------------
+enum class EditDrag { None, Draw, Move, Grip };
+
 struct App {
     HWND hwnd = nullptr;
     HWND videoWnd = nullptr;
@@ -173,7 +184,7 @@ struct App {
     ComPtr<ID2D1HwndRenderTarget> rt;
     ComPtr<ID2D1DeviceContext> dc;
     ComPtr<ID2D1SolidColorBrush> brush;
-    ComPtr<IDWriteTextFormat> fontUi, fontCenter, fontTitle, fontBar;
+    ComPtr<IDWriteTextFormat> fontUi, fontCenter, fontTitle, fontBar, fontIcon;
 
     // Folder navigation
     std::vector<std::wstring> files;
@@ -225,6 +236,26 @@ struct App {
     // Fullscreen
     bool fullscreen = false;
     WINDOWPLACEMENT prevPlacement{ sizeof(WINDOWPLACEMENT) };
+
+    // Editing (annotations stay visible after leaving edit mode)
+    annotate::Doc doc;
+    bool edit = false;
+    unsigned fileRev = 0;            // doc revision that the file on screen contains
+    int nudgeItem = -1;
+    unsigned nudgeRev = 0;           // doc revision made by the last arrow key move (0 = none)
+    annotate::Tool tool = annotate::Tool::Rect;
+    int selItem = -1;                // selected annotation
+    int hotButton = -1;              // toolbar button under the mouse
+    EditDrag editDrag = EditDrag::None;
+    annotate::Item draft;            // shape being drawn
+    int grip = 0;
+    bool dragRecorded = false;       // this drag already has its undo step
+    D2D1_POINT_2F dragLast{};
+    HWND textEdit = nullptr;         // edit control while typing text
+    HFONT textFont = nullptr;
+    annotate::Item textDraft;
+    int textItem = -1;               // existing item being retyped, -1 = new text
+    std::vector<std::wstring> ownCaptures;  // files written by captures in this session
 
     // Capture
     Settings set;
@@ -325,16 +356,20 @@ static bool HasMediaBar() {
     return (g.kind == MediaKind::Video || g.kind == MediaKind::Gif) && g.errorText.empty();
 }
 
+static float EditBarHeight();  // 0 unless editing
+static void EndTextEdit(bool keep);
+static bool EditsUnsaved();
+
 static RECT ClientRect() {
     RECT rc{};
     GetClientRect(g.hwnd, &rc);
     return rc;
 }
 
-// Vertical centre of the image area (above the media bar, if any).
+// Vertical centre of the image area (between the editing toolbar and the media bar, if any).
 static float ViewCenterY() {
     RECT rc = ClientRect();
-    return (rc.bottom - (HasMediaBar() ? BarHeight() : 0.0f)) / 2.0f;
+    return (EditBarHeight() + rc.bottom - (HasMediaBar() ? BarHeight() : 0.0f)) / 2.0f;
 }
 
 static void Invalidate() { InvalidateRect(g.hwnd, nullptr, FALSE); }
@@ -352,6 +387,7 @@ static void UpdateTitle() {
     }
     if (g.fileIndex >= 0 && g.fileIndex < static_cast<int>(g.files.size())) {
         t = fs::path(g.files[g.fileIndex]).filename().wstring();
+        if (EditsUnsaved()) t += L" *";
         t += L"  (" + std::to_wstring(g.fileIndex + 1) + L"/" + std::to_wstring(g.files.size()) + L")";
         if ((g.kind == MediaKind::Image || g.kind == MediaKind::Gif) && g.imgW) {
             t += L"  " + std::to_wstring(g.imgW) + L"x" + std::to_wstring(g.imgH);
@@ -372,13 +408,14 @@ static void UpdateTitle() {
 static void FitView() {
     if (!g.imgW || !g.imgH) return;
     RECT rc = ClientRect();
-    float vw = static_cast<float>(rc.right), vh = std::max(1.0f, rc.bottom - (HasMediaBar() ? BarHeight() : 0.0f));
+    const float top = EditBarHeight();
+    float vw = static_cast<float>(rc.right), vh = std::max(1.0f, rc.bottom - top - (HasMediaBar() ? BarHeight() : 0.0f));
     float s = std::min(vw / g.imgW, vh / g.imgH);
     if (s > 1.0f) s = 1.0f;  // don't upscale small images when fitting
     if (s <= 0) s = 1.0f;
     g.scale = s;
     g.offX = (vw - g.imgW * s) / 2;
-    g.offY = (vh - g.imgH * s) / 2;
+    g.offY = top + (vh - g.imgH * s) / 2;
     g.fit = true;
 }
 
@@ -386,7 +423,7 @@ static void ActualSize() {
     RECT rc = ClientRect();
     g.scale = 1.0f;
     g.offX = (rc.right - static_cast<float>(g.imgW)) / 2;
-    g.offY = (rc.bottom - (HasMediaBar() ? BarHeight() : 0.0f) - static_cast<float>(g.imgH)) / 2;
+    g.offY = ViewCenterY() - static_cast<float>(g.imgH) / 2;
     g.fit = false;
 }
 
@@ -761,6 +798,12 @@ static void SeekToX(int x) {
 // Loading / navigation
 // ---------------------------------------------------------------------------
 static void CloseMedia() {
+    EndTextEdit(false);
+    g.doc.Clear();
+    g.fileRev = g.nudgeRev = 0;
+    g.edit = false;
+    g.selItem = g.hotButton = -1;
+    g.editDrag = EditDrag::None;
     KillTimer(g.hwnd, TIMER_GIF);
     KillTimer(g.hwnd, TIMER_VIDEO_UI);
     if (g.engine) {
@@ -869,13 +912,13 @@ static void OpenPath(const std::wstring& path) {
 
 static void Navigate(int delta) {
     int n = static_cast<int>(g.files.size());
-    if (n == 0) return;
+    if (n == 0 || !ResolveUnsaved()) return;
     g.fileIndex = ((g.fileIndex + delta) % n + n) % n;
     LoadCurrent();
 }
 
 static void NavigateTo(int index) {
-    if (g.files.empty()) return;
+    if (g.files.empty() || !ResolveUnsaved()) return;
     g.fileIndex = std::clamp(index, 0, static_cast<int>(g.files.size()) - 1);
     LoadCurrent();
 }
@@ -929,7 +972,7 @@ static void ToggleFullscreen() {
 // Rendering
 // ---------------------------------------------------------------------------
 static HRESULT CreateFonts() {
-    g.fontUi.Reset(); g.fontCenter.Reset(); g.fontTitle.Reset(); g.fontBar.Reset();
+    g.fontUi.Reset(); g.fontCenter.Reset(); g.fontTitle.Reset(); g.fontBar.Reset(); g.fontIcon.Reset();
     const wchar_t* face = L"Malgun Gothic";
     HR(g.dwrite->CreateTextFormat(face, nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
         DWRITE_FONT_STRETCH_NORMAL, 14.0f * g.dpi, L"ko-kr", &g.fontUi));
@@ -944,6 +987,10 @@ static HRESULT CreateFonts() {
         DWRITE_FONT_STRETCH_NORMAL, 13.0f * g.dpi, L"ko-kr", &g.fontBar));
     g.fontBar->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
     g.fontBar->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    HR(g.dwrite->CreateTextFormat(L"Segoe MDL2 Assets", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_FONT_STRETCH_NORMAL, 16.0f * g.dpi, L"ko-kr", &g.fontIcon));
+    g.fontIcon->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+    g.fontIcon->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     return S_OK;
 }
 
@@ -1007,6 +1054,7 @@ static const wchar_t* kHelpText =
     L"화면 캡처  PrtSc 전체 · Alt+PrtSc 활성 창 · Shift+PrtSc 영역\n"
     L"화면 녹화  Ctrl+R 영역 녹화  ·  녹화 중: F9 중지 · Shift+F9 일시정지\n"
     L"창을 닫아도 트레이에 남아 캡처 단축키 동작  ·  종료  트레이 아이콘 우클릭 → 종료\n"
+    L"이미지 편집  E  (도형 · 화살표 · 형광펜 · 글씨 · 번호)\n"
     L"클립보드 복사  Ctrl+C  ·  저장  Ctrl+S  ·  처음 화면  Ctrl+N  ·  메뉴  우클릭\n"
     L"도움말  F1";
 
@@ -1097,7 +1145,7 @@ static void DrawWelcome() {
     DrawLabel(L"BeetleView", g.fontTitle.Get(), D2D1::RectF(0, top, w, top + 50 * g.dpi), D2D1::ColorF(0x3FB950));
     DrawLabel(L"이미지 · GIF · 동영상 뷰어 · 화면 캡처     v" BEETLEVIEW_VERSION_WSTRING, g.fontCenter.Get(),
         D2D1::RectF(0, top + 50 * g.dpi, w, top + 80 * g.dpi), D2D1::ColorF(0xAAAAAA));
-    DrawLabel(kHelpText, g.fontCenter.Get(), D2D1::RectF(0, top + 90 * g.dpi, w, top + 380 * g.dpi), D2D1::ColorF(0xCCCCCC));
+    DrawLabel(kHelpText, g.fontCenter.Get(), D2D1::RectF(0, top + 90 * g.dpi, w, top + 400 * g.dpi), D2D1::ColorF(0xCCCCCC));
 }
 
 static void DrawHelpOverlay() {
@@ -1182,6 +1230,9 @@ static void LoadSettings() {
     s.recClicks = RegReadDword(L"RecordClicks", 1) != 0;
     s.recCountdown = RegReadDword(L"RecordCountdown", 1) != 0;
     s.trayOnClose = RegReadDword(L"TrayOnClose", 1) != 0;
+    s.editAfterCapture = RegReadDword(L"EditAfterCapture", 1) != 0;
+    s.editColor = std::clamp(static_cast<int>(RegReadDword(L"EditColor", 0)), 0, 5);
+    s.editSize = std::clamp(static_cast<int>(RegReadDword(L"EditSize", 1)), 0, 2);
     s.trayHintShown = RegReadDword(L"TrayHintShown", 0) != 0;
     s.recordFolder = RegReadString(L"RecordFolder");
     if (s.recordFolder.empty()) s.recordFolder = DefaultRecordFolder();
@@ -1206,6 +1257,9 @@ static void SaveSettings() {
     RegWriteString(L"RecordFolder", s.recordFolder);
     RegWriteDword(L"TrayOnClose", s.trayOnClose);
     RegWriteDword(L"TrayHintShown", s.trayHintShown);
+    RegWriteDword(L"EditAfterCapture", s.editAfterCapture);
+    RegWriteDword(L"EditColor", static_cast<DWORD>(s.editColor));
+    RegWriteDword(L"EditSize", static_cast<DWORD>(s.editSize));
 }
 
 // ---------------------------------------------------------------------------
@@ -1574,10 +1628,14 @@ static HRESULT CopyImageToClipboard(IWICBitmapSource* src) {
 }
 
 // The still image currently on screen (static image or current GIF frame).
+static HRESULT ImageToSave(ComPtr<IWICBitmap>& out);
+
 static bool CurrentImageSource(ComPtr<IWICBitmapSource>& out) {
     if (!g.errorText.empty()) return false;
     if (g.kind == MediaKind::Image && g.image) {
-        out = g.image;
+        ComPtr<IWICBitmap> bmp;  // with the annotations
+        if (FAILED(ImageToSave(bmp))) return false;
+        out = bmp;
         return true;
     }
     if (g.kind == MediaKind::Gif && !g.canvas.empty()) {
@@ -1592,6 +1650,7 @@ static bool CurrentImageSource(ComPtr<IWICBitmapSource>& out) {
 }
 
 static void CopyCurrentImage() {
+    EndTextEdit(true);
     ComPtr<IWICBitmapSource> src;
     if (!CurrentImageSource(src)) {
         ShowToast(L"복사할 이미지가 없습니다.");
@@ -1671,6 +1730,7 @@ static bool SaveWithDialog(IWICBitmapSource* src, std::wstring& savedPath) {
 }
 
 static void SaveAsDialog() {
+    EndTextEdit(true);
     ComPtr<IWICBitmapSource> src;
     if (!CurrentImageSource(src)) {
         ShowToast(L"저장할 이미지가 없습니다.");
@@ -1678,10 +1738,16 @@ static void SaveAsDialog() {
     }
     std::wstring path;
     if (!SaveWithDialog(src.Get(), path)) return;
+    g.doc.MarkSaved();
     if (g.unsaved) {
-        g.unsaved = false;  // it is on disk now; show it as a normal file
-        OpenPath(path);
+        g.unsaved = false;  // it is on disk now: a normal file, whose annotations can still be changed
+        BuildFileList(path);
+        g.ownCaptures.push_back(g.files[g.fileIndex]);
+        g.fileRev = g.doc.Rev();
+    } else if (g.fileIndex >= 0 && _wcsicmp(path.c_str(), g.files[g.fileIndex].c_str()) == 0) {
+        g.fileRev = g.doc.Rev();
     }
+    UpdateTitle();
     ShowToast(L"저장했습니다: " + path);
 }
 
@@ -1829,32 +1895,672 @@ static void ShowUnsavedImage(const ComPtr<IWICBitmap>& bmp) {
     Invalidate();
 }
 
-// If an unsaved capture is on screen, asks whether to save it before it is replaced.
+// ---------------------------------------------------------------------------
+// Image editing: shapes, text and numbers on top of the image (model and drawing: annotate.cpp)
+// ---------------------------------------------------------------------------
+using annotate::Tool;
+
+static const uint32_t kEditColors[] = { 0xE53935, 0xFFC107, 0x43A047, 0x1E88E5, 0x000000, 0xFFFFFF };
+constexpr int kEditColorCount = static_cast<int>(ARRAYSIZE(kEditColors));
+constexpr int kEditSizeCount = 3;
+
+// Toolbar buttons: tools are 0..8, then these.
+enum : int { EB_COLOR = 20, EB_SIZE = 40, EB_UNDO = 50, EB_REDO, EB_DELETE, EB_COPY, EB_SAVE, EB_CLOSE };
+
+struct EditButton {
+    int id;
+    RECT r;
+};
+
+// Lays the buttons out left to right, wrapping in narrow windows. Returns the height of the bar.
+static int LayoutEditBar(std::vector<EditButton>* out) {
+    static const int groups[][10] = {
+        { 0, 1, 2, 3, 4, 5, 6, 7, 8, -1 },
+        { EB_COLOR, EB_COLOR + 1, EB_COLOR + 2, EB_COLOR + 3, EB_COLOR + 4, EB_COLOR + 5, -1 },
+        { EB_SIZE, EB_SIZE + 1, EB_SIZE + 2, -1 },
+        { EB_UNDO, EB_REDO, EB_DELETE, -1 },
+        { EB_COPY, EB_SAVE, EB_CLOSE, -1 },
+    };
+    const int pad = static_cast<int>(6 * g.dpi), cell = static_cast<int>(34 * g.dpi), gap = static_cast<int>(12 * g.dpi);
+    const int width = ClientRect().right;
+    int x = pad, y = pad;
+    for (const auto& grp : groups) {
+        if (x > pad) x += gap;
+        for (const int* id = grp; *id >= 0; ++id) {
+            if (x + cell > width - pad && x > pad) {
+                x = pad;
+                y += cell;
+            }
+            if (out) out->push_back({ *id, { x, y, x + cell, y + cell } });
+            x += cell;
+        }
+    }
+    return y + cell + pad;
+}
+
+static float EditBarHeight() { return g.edit ? static_cast<float>(LayoutEditBar(nullptr)) : 0.0f; }
+
+static int EditButtonAt(int x, int y) {
+    std::vector<EditButton> b;
+    LayoutEditBar(&b);
+    for (const auto& e : b)
+        if (PtInRect(&e.r, { x, y })) return e.id;
+    return -1;
+}
+
+static annotate::Gfx EditGfx() { return { g.d2d.Get(), g.dwrite.Get() }; }
+
+static D2D1_POINT_2F ToImage(int x, int y, bool clamp) {
+    D2D1_POINT_2F p{ (x - g.offX) / g.scale, (y - g.offY) / g.scale };
+    if (clamp) {
+        p.x = std::clamp(p.x, 0.0f, static_cast<float>(g.imgW));
+        p.y = std::clamp(p.y, 0.0f, static_cast<float>(g.imgH));
+    }
+    return p;
+}
+
+// Size in image pixels. Photos shown scaled down get proportionally bigger strokes, so they look the same on screen.
+static float EditSizeFor(Tool t) {
+    static const float stroke[] = { 2.5f, 4.5f, 8 }, marker[] = { 12, 20, 32 }, text[] = { 18, 28, 44 }, number[] = { 24, 34, 50 };
+    const float* s = t == Tool::Marker ? marker : t == Tool::Text ? text : t == Tool::Number ? number : stroke;
+    return s[g.set.editSize] * g.dpi / std::min(1.0f, g.scale);
+}
+
+static void EditChanged() {
+    UpdateTitle();
+    Invalidate();
+}
+
+static bool ValidSelection() { return g.selItem >= 0 && g.selItem < static_cast<int>(g.doc.Items().size()); }
+
+// The image with its annotations.
+static HRESULT RenderEdited(ComPtr<IWICBitmap>& out) {
+    ComPtr<IWICFormatConverter> conv;
+    HR(g.wic->CreateFormatConverter(&conv));
+    HR(conv->Initialize(g.image.Get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom));
+    ComPtr<IWICBitmap> bmp;
+    HR(g.wic->CreateBitmapFromSource(conv.Get(), WICBitmapCacheOnLoad, &bmp));
+    D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_DEFAULT,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.0f, 96.0f);
+    ComPtr<ID2D1RenderTarget> rt;
+    HR(g.d2d->CreateWicBitmapRenderTarget(bmp.Get(), props, &rt));
+    ComPtr<ID2D1SolidColorBrush> brush;
+    HR(rt->CreateSolidColorBrush(D2D1::ColorF(D2D1::ColorF::White), &brush));
+    rt->BeginDraw();
+    rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+    for (const auto& it : g.doc.Items()) annotate::Draw(EditGfx(), rt.Get(), brush.Get(), it);
+    HR(rt->EndDraw());
+    out = bmp;
+    return S_OK;
+}
+
+// What saving / copying the still image should use.
+static HRESULT ImageToSave(ComPtr<IWICBitmap>& out) {
+    if (!g.image) return E_FAIL;
+    if (!g.doc.Empty()) return RenderEdited(out);
+    out = g.image;
+    return S_OK;
+}
+
+static bool EditsUnsaved() { return g.kind == MediaKind::Image && g.image && g.doc.Dirty(); }
+
+// True if the file on screen is a capture of ours: saving edits may replace it without asking.
+static bool ShowingOwnCapture() {
+    if (g.unsaved || g.fileIndex < 0 || g.fileIndex >= static_cast<int>(g.files.size())) return false;
+    return std::any_of(g.ownCaptures.begin(), g.ownCaptures.end(),
+        [](const std::wstring& p) { return _wcsicmp(p.c_str(), g.files[g.fileIndex].c_str()) == 0; });
+}
+
+// True if our capture's file lacks the edits on screen (even if they were saved to another file).
+static bool OwnCaptureOutdated() { return g.image && ShowingOwnCapture() && g.doc.Rev() != g.fileRev; }
+
+// --- Text entry: a real edit control, so the Korean IME works as usual ---
+static WNDPROC g_editProc = nullptr;
+
+static std::wstring WindowText(HWND h) {
+    std::wstring s(static_cast<size_t>(GetWindowTextLengthW(h)) + 1, L'\0');
+    GetWindowTextW(h, s.data(), static_cast<int>(s.size()));
+    s.resize(wcslen(s.c_str()));
+    s.erase(std::remove(s.begin(), s.end(), L'\r'), s.end());
+    return s;
+}
+
+static void EndTextEdit(bool keep) {
+    HWND e = g.textEdit;
+    if (!e) return;
+    const bool hadFocus = GetFocus() == e;
+    if (hadFocus) SetFocus(g.hwnd);  // also makes the IME deliver a syllable that is still being composed
+    g.textEdit = nullptr;            // before destroying it, so its notifications are ignored
+    std::wstring s = WindowText(e);
+    while (!s.empty() && iswspace(s.back())) s.pop_back();
+    DestroyWindow(e);
+    if (g.textFont) DeleteObject(g.textFont);
+    g.textFont = nullptr;
+    const int idx = g.textItem;
+    g.textItem = -1;
+    const bool existing = idx >= 0 && idx < static_cast<int>(g.doc.Items().size());
+    if (keep && existing) {
+        const annotate::Item& old = g.doc.Items()[idx];
+        if (s.empty()) {
+            auto& items = g.doc.Change();
+            items.erase(items.begin() + idx);
+            g.selItem = -1;
+        } else if (old.text != s || old.color != g.textDraft.color || old.size != g.textDraft.size) {
+            annotate::Item& it = g.doc.Change()[idx];
+            it = g.textDraft;
+            it.text = s;
+        }
+    } else if (keep && !s.empty()) {
+        g.textDraft.text = s;
+        g.doc.Change().push_back(g.textDraft);
+    }
+    EditChanged();
+}
+
+// Font and size of the edit control follow the text, so it looks like the result.
+static void LayoutTextEdit() {
+    if (!g.textEdit) return;
+    const float px = g.textDraft.size * g.scale;
+    HFONT font = CreateFontW(-std::max(8, static_cast<int>(std::lround(px))), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Malgun Gothic");
+    SendMessageW(g.textEdit, WM_SETFONT, reinterpret_cast<WPARAM>(font), FALSE);
+    if (g.textFont) DeleteObject(g.textFont);
+    g.textFont = font;
+    std::wstring s = WindowText(g.textEdit);
+    if (s.empty() || s.back() == L'\n') s += L' ';
+    const D2D1_SIZE_F sz = annotate::TextSize(EditGfx(), s, g.textDraft.size);
+    const int w = std::max(static_cast<int>(120 * g.dpi), static_cast<int>(sz.width * g.scale + px * 1.5f));
+    const int h = static_cast<int>(sz.height * g.scale + px * 0.3f);
+    SetWindowPos(g.textEdit, HWND_TOP, static_cast<int>(g.offX + g.textDraft.pts[0].x * g.scale),
+        static_cast<int>(g.offY + g.textDraft.pts[0].y * g.scale), w, h, SWP_NOACTIVATE);
+    InvalidateRect(g.textEdit, nullptr, TRUE);
+}
+
+static LRESULT CALLBACK TextEditProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (msg == WM_KEYDOWN && (wParam == VK_ESCAPE || (wParam == VK_RETURN && GetKeyState(VK_CONTROL) < 0))) {
+        PostMessageW(g.hwnd, WM_APP_TEXT_END, wParam != VK_ESCAPE, reinterpret_cast<LPARAM>(hwnd));
+        return 0;
+    }
+    if (msg == WM_KEYDOWN && wParam == 'A' && GetKeyState(VK_CONTROL) < 0) {
+        SendMessageW(hwnd, EM_SETSEL, 0, -1);
+        return 0;
+    }
+    if (msg == WM_KEYDOWN && wParam == 'S' && GetKeyState(VK_CONTROL) < 0) {  // both finish the text first
+        PostMessageW(g.hwnd, WM_COMMAND, GetKeyState(VK_SHIFT) < 0 ? ID_SAVEAS : ID_SAVE_EDITS, 0);
+        return 0;
+    }
+    if (msg == WM_CHAR && (wParam == 0x13 || wParam == 0x1B || wParam == 0x0A || wParam == 0x01)) return 0;  // their characters would beep
+    return CallWindowProcW(g_editProc, hwnd, msg, wParam, lParam);
+}
+
+// New text at `pos`, or an existing text item when `index` >= 0.
+static void StartTextEdit(D2D1_POINT_2F pos, int index) {
+    EndTextEdit(true);
+    std::wstring text;
+    if (index >= 0) {
+        g.textDraft = g.doc.Items()[index];
+        for (wchar_t c : g.textDraft.text) {
+            if (c == L'\n') text += L'\r';
+            text += c;
+        }
+    } else {
+        g.textDraft = annotate::Item{};
+        g.textDraft.type = Tool::Text;
+        g.textDraft.pts = { pos };
+        g.textDraft.color = kEditColors[g.set.editColor];
+        g.textDraft.size = EditSizeFor(Tool::Text);
+    }
+    g.textItem = index;
+    g.textEdit = CreateWindowExW(0, L"EDIT", text.c_str(), WS_CHILD | ES_MULTILINE | ES_AUTOHSCROLL | ES_AUTOVSCROLL, 0, 0, 10, 10,
+        g.hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (!g.textEdit) return;
+    g_editProc = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(g.textEdit, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(TextEditProc)));
+    LayoutTextEdit();
+    ShowWindow(g.textEdit, SW_SHOW);
+    SetFocus(g.textEdit);
+    SendMessageW(g.textEdit, EM_SETSEL, text.size(), static_cast<LPARAM>(text.size()));
+    Invalidate();
+}
+
+// --- Commands ---
+static void SetEditMode(bool on) {
+    if (on && (g.kind != MediaKind::Image || !g.image || !g.errorText.empty())) {
+        ShowToast(L"이미지를 열었을 때 편집할 수 있습니다 (GIF · 동영상 제외).");
+        return;
+    }
+    EndTextEdit(true);
+    g.edit = on;
+    g.selItem = g.hotButton = -1;
+    g.editDrag = EditDrag::None;
+    if (g.fit) FitView();
+    EditChanged();
+}
+
+// Ctrl+S while editing: our own captures are updated in place, anything else goes through "save as".
+static void SaveEdits() {
+    EndTextEdit(true);
+    if (!ShowingOwnCapture()) {
+        SaveAsDialog();
+        return;
+    }
+    const std::wstring path = g.files[g.fileIndex];
+    if (!OwnCaptureOutdated()) {
+        ShowToast(L"이미 저장되어 있습니다: " + path);
+        return;
+    }
+    ComPtr<IWICBitmap> bmp;
+    if (FAILED(ImageToSave(bmp)) || FAILED(SaveImageFile(bmp.Get(), path))) {
+        ShowToast(L"저장하지 못했습니다: " + path);
+        return;
+    }
+    g.doc.MarkSaved();
+    g.fileRev = g.doc.Rev();
+    UpdateTitle();
+    ShowToast(L"저장했습니다: " + path);
+}
+
+static void DeleteSelected() {
+    if (!ValidSelection()) return;
+    auto& items = g.doc.Change();
+    items.erase(items.begin() + g.selItem);
+    g.selItem = -1;
+    EditChanged();
+}
+
+static void EditUndo(bool redo) {
+    EndTextEdit(true);
+    if (redo) g.doc.Redo();
+    else g.doc.Undo();
+    g.selItem = -1;
+    EditChanged();
+}
+
+// Colour / size buttons also change the selected item (or the text being typed).
+static void ApplyStyle(bool color) {
+    SaveSettings();
+    const uint32_t c = kEditColors[g.set.editColor];
+    if (g.textEdit) {
+        if (color) g.textDraft.color = c;
+        else g.textDraft.size = EditSizeFor(Tool::Text);
+        LayoutTextEdit();
+    } else if (ValidSelection()) {
+        annotate::Item& it = g.doc.Change()[g.selItem];
+        if (color) it.color = c;
+        else it.size = EditSizeFor(it.type);
+    }
+    EditChanged();
+}
+
+static void EditPress(int id) {
+    if (id >= EB_COLOR && id < EB_COLOR + kEditColorCount) {
+        g.set.editColor = id - EB_COLOR;
+        return ApplyStyle(true);
+    }
+    if (id >= EB_SIZE && id < EB_SIZE + kEditSizeCount) {
+        g.set.editSize = id - EB_SIZE;
+        return ApplyStyle(false);
+    }
+    EndTextEdit(true);
+    SetFocus(g.hwnd);
+    switch (id) {
+    case EB_UNDO: EditUndo(false); break;
+    case EB_REDO: EditUndo(true); break;
+    case EB_DELETE: DeleteSelected(); break;
+    case EB_COPY: CopyCurrentImage(); break;
+    case EB_SAVE: SaveEdits(); break;
+    case EB_CLOSE: SetEditMode(false); break;
+    default:
+        g.tool = static_cast<Tool>(id);
+        g.selItem = -1;
+        EditChanged();
+        break;
+    }
+}
+
+// --- Mouse ---
+// Returns false when the viewer should handle the press (dragging the image).
+static bool EditDown(int x, int y, bool dbl) {
+    if (!g.edit) return false;
+    const int btn = EditButtonAt(x, y);
+    if (btn >= 0) {
+        EditPress(btn);
+        return true;
+    }
+    if (y < EditBarHeight()) return true;
+    if (g.textEdit) {  // a click elsewhere finishes the text
+        EndTextEdit(true);
+        return true;
+    }
+    SetFocus(g.hwnd);
+    const auto& items = g.doc.Items();
+    const D2D1_POINT_2F raw = ToImage(x, y, false), p = ToImage(x, y, true);
+    const bool onImage = raw.x == p.x && raw.y == p.y;
+    const float tol = 6 * g.dpi / g.scale;
+    if (g.tool == Tool::Select) {
+        if (ValidSelection()) {
+            const auto grips = annotate::Grips(items[g.selItem]);
+            for (size_t i = 0; i < grips.size(); ++i)
+                if (std::hypot(raw.x - grips[i].x, raw.y - grips[i].y) <= tol * 1.5f) {
+                    g.editDrag = EditDrag::Grip;
+                    g.grip = static_cast<int>(i);
+                    g.dragRecorded = false;
+                    g.dragLast = raw;
+                    SetCapture(g.hwnd);
+                    return true;
+                }
+        }
+        g.selItem = annotate::HitTest(EditGfx(), items, raw, tol);
+        Invalidate();
+        if (g.selItem < 0) return dbl;  // empty spot: drag the image
+        if (dbl && items[g.selItem].type == Tool::Text) {
+            StartTextEdit(items[g.selItem].pts[0], g.selItem);
+            return true;
+        }
+        g.editDrag = EditDrag::Move;
+        g.dragRecorded = false;
+        g.dragLast = raw;
+        SetCapture(g.hwnd);
+        return true;
+    }
+    if (g.tool == Tool::Text) {
+        const int hit = annotate::HitTest(EditGfx(), items, raw, 0);
+        if (onImage) StartTextEdit(p, hit >= 0 && items[hit].type == Tool::Text ? hit : -1);
+        return true;
+    }
+    if (g.tool == Tool::Number) {
+        if (!onImage) return true;
+        annotate::Item it;
+        it.type = Tool::Number;
+        it.pts = { p };
+        it.color = kEditColors[g.set.editColor];
+        it.size = EditSizeFor(Tool::Number);
+        it.number = annotate::NextNumber(items);
+        g.doc.Change().push_back(it);
+        EditChanged();
+        return true;
+    }
+    g.draft = annotate::Item{};
+    g.draft.type = g.tool;
+    g.draft.color = kEditColors[g.set.editColor];
+    g.draft.size = EditSizeFor(g.tool);
+    const bool stroke = g.tool == Tool::Pen || g.tool == Tool::Marker;
+    g.draft.pts.assign(stroke ? 1 : 2, p);
+    g.editDrag = EditDrag::Draw;
+    SetCapture(g.hwnd);
+    Invalidate();
+    return true;
+}
+
+// Shift: squares / circles, and lines in 45 degree steps.
+static D2D1_POINT_2F Constrain(Tool t, D2D1_POINT_2F a, D2D1_POINT_2F b) {
+    if (GetKeyState(VK_SHIFT) >= 0) return b;
+    const float dx = b.x - a.x, dy = b.y - a.y;
+    if (t == Tool::Rect || t == Tool::Ellipse) {
+        const float d = std::max(std::fabs(dx), std::fabs(dy));
+        return { a.x + std::copysign(d, dx), a.y + std::copysign(d, dy) };
+    }
+    const float step = 3.14159265f / 4, ang = std::round(std::atan2(dy, dx) / step) * step, len = std::hypot(dx, dy);
+    return { a.x + std::cos(ang) * len, a.y + std::sin(ang) * len };
+}
+
+static bool EditMove(int x, int y) {
+    if (!g.edit) return false;
+    if (g.editDrag == EditDrag::None) {
+        const int hot = EditButtonAt(x, y);
+        if (hot != g.hotButton) {
+            g.hotButton = hot;
+            Invalidate();
+        }
+        TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, g.hwnd, 0 };
+        TrackMouseEvent(&tme);
+        return false;
+    }
+    const D2D1_POINT_2F raw = ToImage(x, y, false), p = ToImage(x, y, true);
+    if (g.editDrag == EditDrag::Draw) {
+        if (g.draft.type == Tool::Pen || g.draft.type == Tool::Marker) g.draft.pts.push_back(p);
+        else g.draft.pts[1] = Constrain(g.draft.type, g.draft.pts[0], p);
+    } else if (ValidSelection()) {
+        if (!g.dragRecorded && std::hypot(raw.x - g.dragLast.x, raw.y - g.dragLast.y) * g.scale < 2) return true;  // just a click
+        annotate::Item& it = (g.dragRecorded ? g.doc.Continue() : g.doc.Change())[g.selItem];  // one undo step per drag
+        g.dragRecorded = true;
+        if (g.editDrag == EditDrag::Move) {
+            annotate::Offset(it, raw.x - g.dragLast.x, raw.y - g.dragLast.y);
+            g.dragLast = raw;
+        } else {
+            const auto grips = annotate::Grips(it);
+            const size_t n = grips.size();
+            annotate::MoveGrip(it, g.grip, n ? Constrain(it.type, grips[(g.grip + n / 2) % n], p) : p);
+        }
+    }
+    Invalidate();
+    return true;
+}
+
+static void EditUp(bool keep) {
+    if (g.editDrag == EditDrag::None) return;
+    const EditDrag was = g.editDrag;
+    g.editDrag = EditDrag::None;
+    if (was == EditDrag::Draw) {
+        const bool stroke = g.draft.type == Tool::Pen || g.draft.type == Tool::Marker;
+        const bool big = stroke || std::hypot(g.draft.pts[1].x - g.draft.pts[0].x, g.draft.pts[1].y - g.draft.pts[0].y) * g.scale > 3;
+        if (keep && big) g.doc.Change().push_back(g.draft);
+    } else if (!keep && g.dragRecorded) {
+        g.doc.CancelChange();
+    }
+    EditChanged();
+}
+
+// Keys that mean something else while editing. Returns false to fall through to the viewer's keys.
+static bool EditKey(WPARAM vk) {
+    if (!g.edit) return false;
+    const bool ctrl = GetKeyState(VK_CONTROL) < 0, shift = GetKeyState(VK_SHIFT) < 0;
+    if (g.editDrag != EditDrag::None) {
+        if (vk == VK_ESCAPE) {
+            EditUp(false);
+            ReleaseCapture();
+        }
+        return true;  // nothing may replace the image in the middle of a drag
+    }
+    const float step = (shift ? 10.0f : 1.0f) / std::min(1.0f, g.scale);
+    switch (vk) {
+    case 'Z': if (ctrl) EditUndo(shift); return true;
+    case 'Y': if (ctrl) EditUndo(true); return true;
+    case 'S':
+        if (ctrl && shift) SaveAsDialog();
+        else if (ctrl) SaveEdits();
+        return true;
+    case VK_DELETE: DeleteSelected(); return true;
+    case VK_LEFT: case VK_RIGHT: case VK_UP: case VK_DOWN: {
+        if (!ValidSelection()) return false;
+        // Moves in a row are one undo step: a held key would push everything else out of the history.
+        const bool more = g.nudgeRev && g.nudgeRev == g.doc.Rev() && g.nudgeItem == g.selItem;
+        annotate::Offset((more ? g.doc.Continue() : g.doc.Change())[g.selItem], vk == VK_LEFT ? -step : vk == VK_RIGHT ? step : 0,
+            vk == VK_UP ? -step : vk == VK_DOWN ? step : 0);
+        g.nudgeRev = g.doc.Rev();
+        g.nudgeItem = g.selItem;
+        EditChanged();
+        return true;
+    }
+    case VK_ESCAPE:
+        if (g.showHelp) return false;
+        if (ValidSelection()) g.selItem = -1;
+        else if (g.tool != Tool::Select) g.tool = Tool::Select;
+        else SetEditMode(false);
+        EditChanged();
+        return true;
+    default: return false;
+    }
+}
+
+static HCURSOR EditCursor(int x, int y) {
+    LPCWSTR id = IDC_ARROW;
+    if (y >= EditBarHeight()) {
+        if (g.tool == Tool::Text) id = IDC_IBEAM;
+        else if (g.tool != Tool::Select) id = IDC_CROSS;
+        else if (g.editDrag != EditDrag::None || annotate::HitTest(EditGfx(), g.doc.Items(), ToImage(x, y, false), 6 * g.dpi / g.scale) >= 0)
+            id = IDC_SIZEALL;
+    }
+    return LoadCursorW(nullptr, id);
+}
+
+// --- Drawing ---
+static void DrawAnnotations() {
+    if (g.doc.Empty() && g.editDrag != EditDrag::Draw) return;
+    const D2D1_RECT_F img = D2D1::RectF(g.offX, g.offY, g.offX + g.imgW * g.scale, g.offY + g.imgH * g.scale);
+    g.rt->PushAxisAlignedClip(img, D2D1_ANTIALIAS_MODE_ALIASED);
+    g.rt->SetTransform(D2D1::Matrix3x2F::Scale(g.scale, g.scale) * D2D1::Matrix3x2F::Translation(g.offX, g.offY));
+    g.rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+    const auto& items = g.doc.Items();
+    for (int i = 0; i < static_cast<int>(items.size()); ++i)
+        if (!(g.textEdit && i == g.textItem)) annotate::Draw(EditGfx(), g.rt.Get(), g.brush.Get(), items[i]);
+    if (g.editDrag == EditDrag::Draw) annotate::Draw(EditGfx(), g.rt.Get(), g.brush.Get(), g.draft);
+    g.rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_DEFAULT);
+    g.rt->SetTransform(D2D1::Matrix3x2F::Identity());
+    g.rt->PopAxisAlignedClip();
+
+    if (g.edit && ValidSelection() && !g.textEdit) {
+        const D2D1_RECT_F b = annotate::Bounds(EditGfx(), items[g.selItem]);
+        const float m = 3 * g.dpi;
+        g.brush->SetColor(D2D1::ColorF(0x3FB950));
+        g.rt->DrawRectangle(D2D1::RectF(g.offX + b.left * g.scale - m, g.offY + b.top * g.scale - m, g.offX + b.right * g.scale + m,
+            g.offY + b.bottom * g.scale + m), g.brush.Get(), 1.0f * g.dpi);
+        for (const auto& p : annotate::Grips(items[g.selItem])) {
+            const D2D1_ELLIPSE e = D2D1::Ellipse({ g.offX + p.x * g.scale, g.offY + p.y * g.scale }, 5 * g.dpi, 5 * g.dpi);
+            g.brush->SetColor(D2D1::ColorF(0xFFFFFF));
+            g.rt->FillEllipse(e, g.brush.Get());
+            g.brush->SetColor(D2D1::ColorF(0x3FB950));
+            g.rt->DrawEllipse(e, g.brush.Get(), 1.5f * g.dpi);
+        }
+    }
+}
+
+static std::wstring EditButtonName(int id) {
+    static const wchar_t* tools[] = { L"선택 · 이동", L"사각형", L"원", L"화살표", L"선", L"펜", L"형광펜", L"글씨", L"번호" };
+    static const wchar_t* colors[] = { L"빨강", L"노랑", L"초록", L"파랑", L"검정", L"하양" };
+    static const wchar_t* sizes[] = { L"가늘게 · 작게", L"보통", L"굵게 · 크게" };
+    if (id >= 0 && id < annotate::kToolCount) return tools[id];
+    if (id >= EB_COLOR && id < EB_COLOR + kEditColorCount) return colors[id - EB_COLOR];
+    if (id >= EB_SIZE && id < EB_SIZE + kEditSizeCount) return sizes[id - EB_SIZE];
+    switch (id) {
+    case EB_UNDO: return L"실행 취소 (Ctrl+Z)";
+    case EB_REDO: return L"다시 실행 (Ctrl+Y)";
+    case EB_DELETE: return L"선택한 항목 삭제 (Delete)";
+    case EB_COPY: return L"클립보드에 복사 (Ctrl+C)";
+    case EB_SAVE: return L"저장 (Ctrl+S)";
+    case EB_CLOSE: return L"편집 끝내기 (E)";
+    default: return L"";
+    }
+}
+
+static void DrawEditBar() {
+    std::vector<EditButton> buttons;
+    const float h = static_cast<float>(LayoutEditBar(&buttons));
+    FillBox(D2D1::RectF(0, 0, static_cast<float>(ClientRect().right), h), D2D1::ColorF(0x262626));
+    RECT hot{};
+    for (const auto& b : buttons) {
+        const float pad = 2 * g.dpi;
+        const D2D1_RECT_F r = D2D1::RectF(b.r.left + pad, b.r.top + pad, b.r.right - pad, b.r.bottom - pad);
+        const float cx = (r.left + r.right) / 2, cy = (r.top + r.bottom) / 2, u = g.dpi;
+        const bool tool = b.id < annotate::kToolCount, color = b.id >= EB_COLOR && b.id < EB_COLOR + kEditColorCount;
+        const bool size = b.id >= EB_SIZE && b.id < EB_SIZE + kEditSizeCount;
+        const bool active = (tool && b.id == static_cast<int>(g.tool)) || (size && b.id - EB_SIZE == g.set.editSize);
+        if (active || b.id == g.hotButton) {
+            g.brush->SetColor(D2D1::ColorF(active ? 0x2E7D3C : 0x404040));
+            g.rt->FillRoundedRectangle(D2D1::RoundedRect(r, 4 * u, 4 * u), g.brush.Get());
+        }
+        if (b.id == g.hotButton) hot = b.r;
+        const bool enabled = b.id == EB_UNDO ? g.doc.CanUndo() : b.id == EB_REDO ? g.doc.CanRedo() : b.id == EB_DELETE ? ValidSelection() : true;
+        const uint32_t ink = enabled ? 0xF0F0F0 : 0x6A6A6A;
+        if (color) {
+            const bool on = b.id - EB_COLOR == g.set.editColor;
+            g.brush->SetColor(D2D1::ColorF(kEditColors[b.id - EB_COLOR]));
+            g.rt->FillEllipse(D2D1::Ellipse({ cx, cy }, 9 * u, 9 * u), g.brush.Get());
+            g.brush->SetColor(D2D1::ColorF(on ? 0xFFFFFF : 0x707070));
+            g.rt->DrawEllipse(D2D1::Ellipse({ cx, cy }, (on ? 12 : 9) * u, (on ? 12 : 9) * u), g.brush.Get(), (on ? 2 : 1) * u);
+        } else if (size) {
+            const float d = (3.0f + 2.5f * (b.id - EB_SIZE)) * u;
+            g.brush->SetColor(D2D1::ColorF(ink));
+            g.rt->FillEllipse(D2D1::Ellipse({ cx, cy }, d, d), g.brush.Get());
+        } else if (tool) {  // the tools' icons are small versions of what they draw
+            annotate::Item it;
+            it.type = static_cast<Tool>(b.id);
+            it.color = ink;
+            it.size = 2 * u;
+            const float k = 8 * u;
+            switch (it.type) {
+            case Tool::Select: break;
+            case Tool::Rect: it.pts = { { cx - k, cy - k * 0.75f }, { cx + k, cy + k * 0.75f } }; break;
+            case Tool::Ellipse: it.pts = { { cx - k, cy - k * 0.85f }, { cx + k, cy + k * 0.85f } }; break;
+            case Tool::Arrow: it.pts = { { cx - k, cy + k * 0.7f }, { cx + k, cy - k * 0.7f } }; break;
+            case Tool::Line: it.pts = { { cx - k, cy + k * 0.7f }, { cx + k, cy - k * 0.7f } }; break;
+            case Tool::Pen:
+                for (int i = 0; i <= 16; ++i) it.pts.push_back({ cx - k + i * k / 8, cy - std::sin(i * 0.39f) * k * 0.6f });
+                break;
+            case Tool::Marker: it.size = 9 * u; it.color = 0xFFE040; it.pts = { { cx - k * 0.8f, cy }, { cx + k * 0.8f, cy } }; break;
+            case Tool::Text: {
+                it.text = L"가";
+                it.size = 17 * u;
+                const D2D1_SIZE_F s = annotate::TextSize(EditGfx(), it.text, it.size);
+                it.pts = { { cx - s.width / 2, cy - s.height / 2 } };
+                break;
+            }
+            case Tool::Number: it.number = 1; it.size = 19 * u; it.pts = { { cx, cy } }; break;
+            }
+            if (it.type == Tool::Select) DrawLabel(L"\xE8B0", g.fontIcon.Get(), r, D2D1::ColorF(ink));
+            else annotate::Draw(EditGfx(), g.rt.Get(), g.brush.Get(), it);
+        } else {
+            const wchar_t* glyph = b.id == EB_UNDO ? L"\xE7A7" : b.id == EB_REDO ? L"\xE7A6" : b.id == EB_DELETE ? L"\xE74D"
+                                 : b.id == EB_COPY ? L"\xE8C8" : b.id == EB_SAVE ? L"\xE74E" : L"\xE711";
+            DrawLabel(glyph, g.fontIcon.Get(), r, D2D1::ColorF(ink));
+        }
+    }
+    const std::wstring name = EditButtonName(g.hotButton);
+    if (!name.empty()) {
+        const float w = (name.size() * 13.0f + 20) * g.dpi;
+        const float x = std::clamp((hot.left + hot.right) / 2.0f - w / 2, 0.0f, std::max(0.0f, ClientRect().right - w));
+        const D2D1_RECT_F r = D2D1::RectF(x, h + 4 * g.dpi, x + w, h + 30 * g.dpi);
+        g.brush->SetColor(D2D1::ColorF(0x101010, 0.92f));
+        g.rt->FillRoundedRectangle(D2D1::RoundedRect(r, 4 * g.dpi, 4 * g.dpi), g.brush.Get());
+        DrawLabel(name, g.fontCenter.Get(), r, D2D1::ColorF(0xF0F0F0));
+    }
+}
+
+// If an unsaved capture or unsaved edits are on screen, asks whether to save it before it is replaced.
 // Yes: save to the capture folder (or, if that fails, wherever the user picks). No: discard.
 // Returns false when the user cancelled, in which case the capture must be kept.
 static bool ResolveUnsaved() {
-    if (!g.unsaved || !g.image) return true;
+    EndTextEdit(true);
+    const bool own = ShowingOwnCapture();
+    if ((!g.unsaved || !g.image) && !EditsUnsaved()) return true;
+    const std::wstring path = own ? g.files[g.fileIndex] : NewCapturePath();
     int r;
     {
         ModalScope modal;
         r = MessageBoxW(g.hwnd,
-            (L"저장하지 않은 캡처가 있습니다.\n캡처 폴더에 저장할까요?\n\n" + g.set.saveFolder).c_str(),
+            (g.unsaved ? L"저장하지 않은 캡처가 있습니다.\n캡처 폴더에 저장할까요?\n\n" + g.set.saveFolder
+             : own     ? L"편집한 내용을 저장할까요?\n\n" + path
+                       : L"편집한 내용을 캡처 폴더에 새 이미지로 저장할까요?\n(원본은 그대로 둡니다)\n\n" + g.set.saveFolder).c_str(),
             kAppName, MB_YESNOCANCEL | MB_ICONQUESTION);
     }
     if (r == IDCANCEL) return false;
     if (r == IDYES) {
-        std::wstring path = NewCapturePath();
-        if (FAILED(SaveImageFile(g.image.Get(), path))) {
+        ComPtr<IWICBitmap> bmp;
+        if (FAILED(ImageToSave(bmp))) {
+            ShowToast(L"편집한 이미지를 만들지 못했습니다.");
+            return false;
+        }
+        if (FAILED(SaveImageFile(bmp.Get(), path))) {
             {
                 ModalScope modal;
                 MessageBoxW(g.hwnd, (L"캡처 폴더에 저장하지 못했습니다:\n" + path + L"\n\n다른 위치를 선택하세요.").c_str(),
                     kAppName, MB_OK | MB_ICONERROR);
             }
             std::wstring other;
-            if (!SaveWithDialog(g.image.Get(), other)) return false;  // still not saved: keep it
+            if (!SaveWithDialog(bmp.Get(), other)) return false;  // still not saved: keep it
         }
     }
     g.unsaved = false;
+    g.doc.MarkSaved();
     return true;
 }
 
@@ -1866,9 +2572,16 @@ static bool SaveUnsavedQuietly() {
         return SUCCEEDED(SaveImageFile(bmp, NewCapturePath())) ||
                SUCCEEDED(SaveImageFile(bmp, NewTimestampPath(DefaultCaptureFolder(), L".png")));
     };
-    if (g.unsaved && g.image && save(g.image.Get())) g.unsaved = false;
+    EndTextEdit(true);
+    if ((g.unsaved && g.image) || EditsUnsaved()) {  // edits go to a new file, the original stays
+        ComPtr<IWICBitmap> bmp;
+        if (SUCCEEDED(ImageToSave(bmp)) && save(bmp.Get())) {
+            g.unsaved = false;
+            g.doc.MarkSaved();
+        }
+    }
     if (g.pendingCapture && save(g.pendingCapture.Get())) g.pendingCapture.Reset();
-    return !(g.unsaved && g.image) && !g.pendingCapture;
+    return !(g.unsaved && g.image) && !EditsUnsaved() && !g.pendingCapture;
 }
 
 static void HandleCaptureResult(capture::Image& img) {
@@ -1904,6 +2617,7 @@ static void HandleCaptureResult(capture::Image& img) {
         std::wstring path = NewCapturePath();
         if (SUCCEEDED(SaveImageFile(bmp.Get(), path))) {
             OpenPath(path);
+            if (g.fileIndex >= 0) g.ownCaptures.push_back(g.files[g.fileIndex]);  // as listed: normalised
             msg += L"\n저장: " + path;
         } else {
             ShowUnsavedImage(bmp);
@@ -1913,6 +2627,7 @@ static void HandleCaptureResult(capture::Image& img) {
         ShowUnsavedImage(bmp);
         msg += L" · Ctrl+S로 저장";
     }
+    if (g.set.editAfterCapture && g.kind == MediaKind::Image && g.image) SetEditMode(true);
     ShowToast(msg);
 }
 
@@ -2118,6 +2833,7 @@ static void ShowContextMenu(POINT pt, bool tray = false) {
     AppendMenuW(opt, MF_STRING | (g.set.hideWindow ? MF_CHECKED : 0), ID_OPT_HIDE, L"캡처 전에 BeetleView 숨기기");
     AppendMenuW(opt, MF_STRING | (g.set.autoSave ? MF_CHECKED : 0), ID_OPT_AUTOSAVE, L"자동 저장");
     AppendMenuW(opt, MF_STRING | (g.set.copyClipboard ? MF_CHECKED : 0), ID_OPT_CLIPBOARD, L"클립보드에 자동 복사");
+    AppendMenuW(opt, MF_STRING | (g.set.editAfterCapture ? MF_CHECKED : 0), ID_OPT_EDIT, L"캡처 후 편집 도구 표시");
     AppendMenuW(opt, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(opt, MF_STRING, ID_OPEN_FOLDER, L"저장 폴더 열기");
     AppendMenuW(opt, MF_STRING, ID_CHANGE_FOLDER, L"저장 폴더 변경...");
@@ -2168,6 +2884,8 @@ static void ShowContextMenu(POINT pt, bool tray = false) {
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(rec), recActive ? L"화면 녹화 (녹화 중)" : L"화면 녹화");
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(recOpt), L"녹화 옵션");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING | (g.edit ? MF_CHECKED : 0) | (g.kind == MediaKind::Image ? imageFlag : MF_GRAYED), ID_EDIT,
+        L"이미지 편집 (도형 · 글씨)\tE");
     AppendMenuW(menu, MF_STRING | imageFlag, ID_COPY, L"클립보드에 복사\tCtrl+C");
     AppendMenuW(menu, MF_STRING | imageFlag, ID_SAVEAS, L"다른 이름으로 저장...\tCtrl+S");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -2278,6 +2996,9 @@ static void OnCommand(UINT id) {
     case ID_CHANGE_FOLDER: ChangeFolder(g.set.saveFolder, L"캡처 저장 폴더 선택", L"캡처 저장 폴더: "); break;
     case ID_COPY: CopyCurrentImage(); break;
     case ID_SAVEAS: SaveAsDialog(); break;
+    case ID_SAVE_EDITS: SaveEdits(); break;
+    case ID_EDIT: SetEditMode(!g.edit); break;
+    case ID_OPT_EDIT: g.set.editAfterCapture = !g.set.editAfterCapture; SaveSettings(); break;
     case ID_FULLSCREEN: ToggleFullscreen(); break;
     case ID_HELP: g.showHelp = !g.showHelp; Invalidate(); break;
     case ID_HOME: GoHome(); break;
@@ -2315,6 +3036,8 @@ static void OnPaint() {
         } else if (g.kind == MediaKind::Image || g.kind == MediaKind::Gif) {
             EnsureBitmap();
             DrawImage();
+            DrawAnnotations();
+            if (g.edit) DrawEditBar();
             if (g.kind == MediaKind::Gif) DrawMediaBar();
         } else if (g.kind == MediaKind::Video) {
             if (g.videoReady && g.engine && !g.engine->HasVideo()) {
@@ -2346,13 +3069,18 @@ static bool InMediaBar(int y) {
 }
 
 static void OnKey(WPARAM vk) {
+    if (EditKey(vk)) return;
     bool ctrl = GetKeyState(VK_CONTROL) < 0;
     bool video = g.kind == MediaKind::Video;
     RECT rc = ClientRect();
     switch (vk) {
     case 'O': if (ctrl) ShowOpenDialog(); break;
     case 'C': if (ctrl) CopyCurrentImage(); break;
-    case 'S': if (ctrl) SaveAsDialog(); break;
+    case 'S':
+        if (ctrl && GetKeyState(VK_SHIFT) >= 0 && OwnCaptureOutdated()) SaveEdits();  // edited, then left edit mode
+        else if (ctrl) SaveAsDialog();
+        break;
+    case 'E': SetEditMode(!g.edit); break;
     case 'N': if (ctrl) GoHome(); break;
     case 'R': if (ctrl) ToggleRecording(); break;
     case VK_LEFT: if (video) SeekBy(-5); else Navigate(-1); break;
@@ -2413,6 +3141,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
     case WM_SIZE:
         if (g.rt) g.rt->Resize(D2D1::SizeU(LOWORD(lParam), HIWORD(lParam)));
         if (g.fit) FitView();
+        LayoutTextEdit();
         LayoutVideo();
         UpdateTitle();
         FlushPendingNotice();
@@ -2440,6 +3169,8 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         OnKey(wParam);
         return 0;
     case WM_MOUSEWHEEL: {
+        if (g.editDrag != EditDrag::None) return 0;
+        EndTextEdit(true);
         int delta = GET_WHEEL_DELTA_WPARAM(wParam);
         if (g.kind == MediaKind::Video) {
             g.volume = std::clamp(g.volume + (delta > 0 ? 0.05 : -0.05), 0.0, 1.0);
@@ -2455,6 +3186,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
     }
     case WM_LBUTTONDOWN: {
         int x = GET_X_LPARAM(lParam), y = GET_Y_LPARAM(lParam);
+        if (EditDown(x, y, false)) return 0;
         SetFocus(hwnd);
         if (InMediaBar(y)) {
             if (x < BarHeight()) {
@@ -2474,7 +3206,37 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         }
         return 0;
     }
+    case WM_MOUSELEAVE:
+        if (g.hotButton >= 0) {
+            g.hotButton = -1;
+            Invalidate();
+        }
+        return 0;
+    case WM_SETCURSOR:
+        if (g.edit && LOWORD(lParam) == HTCLIENT && reinterpret_cast<HWND>(wParam) == hwnd) {
+            POINT p{};
+            GetCursorPos(&p);
+            ScreenToClient(hwnd, &p);
+            SetCursor(EditCursor(p.x, p.y));
+            return TRUE;
+        }
+        break;
+    case WM_CTLCOLOREDIT:
+        if (reinterpret_cast<HWND>(lParam) == g.textEdit) {  // dark text on white, light text on dark
+            const uint32_t c = g.textDraft.color;
+            const bool light = ((c >> 16) & 255) * 3 + ((c >> 8) & 255) * 6 + (c & 255) > 1600;
+            HDC dc = reinterpret_cast<HDC>(wParam);
+            SetTextColor(dc, RGB((c >> 16) & 255, (c >> 8) & 255, c & 255));
+            SetBkColor(dc, light ? RGB(48, 48, 48) : RGB(255, 255, 255));
+            SetDCBrushColor(dc, light ? RGB(48, 48, 48) : RGB(255, 255, 255));
+            return reinterpret_cast<LRESULT>(GetStockObject(DC_BRUSH));
+        }
+        break;
+    case WM_APP_TEXT_END:
+        if (g.textEdit && reinterpret_cast<HWND>(lParam) == g.textEdit) EndTextEdit(wParam != 0);
+        return 0;
     case WM_MOUSEMOVE:
+        if (EditMove(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam))) return 0;
         if (g.seeking) {
             SeekToX(GET_X_LPARAM(lParam));
         } else if (g.dragging) {
@@ -2486,6 +3248,11 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         return 0;
     case WM_LBUTTONUP:
     case WM_CAPTURECHANGED:
+        if (g.editDrag != EditDrag::None) {
+            EditUp(true);
+            if (msg == WM_LBUTTONUP) ReleaseCapture();
+            return 0;
+        }
         if (g.seeking || g.dragging) {
             const bool wasSeeking = g.seeking;
             g.seeking = g.dragging = false;
@@ -2497,6 +3264,10 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         }
         return 0;
     case WM_LBUTTONDBLCLK:
+        if (g.edit) {
+            EditDown(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), true);
+            return 0;
+        }
         if (!InMediaBar(GET_Y_LPARAM(lParam))) ToggleFullscreen();
         return 0;
     case WM_APP_VIDEO_CLICK:
@@ -2512,7 +3283,8 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             std::wstring p(len + 1, L'\0');
             DragQueryFileW(drop, 0, p.data(), len + 1);
             p.resize(len);
-            OpenPath(p);
+            g.pendingOpen = p;
+            PostMessageW(hwnd, WM_APP_OPEN_PENDING, 0, 0);
         }
         DragFinish(drop);
         SetForegroundWindow(hwnd);
@@ -2546,6 +3318,9 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 KillTimer(hwnd, TIMER_TRAY);
                 if (!IsWindowVisible(hwnd)) ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
             }
+        } else if (wParam == TIMER_OPEN) {
+            KillTimer(hwnd, TIMER_OPEN);
+            PostMessageW(hwnd, WM_APP_OPEN_PENDING, 0, 0);
         } else if (wParam == TIMER_CLOSE) {
             if (g.modal > 0 || g.capturing) return 0;
             KillTimer(hwnd, TIMER_CLOSE);
@@ -2577,6 +3352,13 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         return 0;
     }
     case WM_COMMAND:
+        if (lParam) {  // notifications of the text being typed
+            if (reinterpret_cast<HWND>(lParam) == g.textEdit) {
+                if (HIWORD(wParam) == EN_CHANGE) LayoutTextEdit();
+                else if (HIWORD(wParam) == EN_KILLFOCUS) PostMessageW(hwnd, WM_APP_TEXT_END, TRUE, lParam);
+            }
+            return 0;
+        }
         OnCommand(LOWORD(wParam));
         return 0;
     // System move/size loops and the window menu are modal too: no capture hotkeys meanwhile.
@@ -2608,6 +3390,10 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         OnRecordingDone();
         return 0;
     case WM_APP_OPEN_PENDING:
+        if (g.modal > 0 || g.capturing) {  // e.g. a save prompt about the current image: don't swap it
+            SetTimer(hwnd, TIMER_OPEN, 200, nullptr);
+            return 0;
+        }
         if (!g.pendingOpen.empty()) {
             std::wstring p;
             p.swap(g.pendingOpen);
@@ -2669,7 +3455,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
     case WM_QUERYENDSESSION:
         // Ask Windows to wait while WM_ENDSESSION finishes the files.
         if (recorder::Active()) ShutdownBlockReasonCreate(hwnd, L"화면 녹화를 저장하고 있습니다.");
-        else if (g.unsaved) ShutdownBlockReasonCreate(hwnd, L"캡처를 저장하고 있습니다.");
+        else if (g.unsaved || EditsUnsaved()) ShutdownBlockReasonCreate(hwnd, L"캡처를 저장하고 있습니다.");
         // Only an installer's Restart Manager should start us again (quietly, in the tray). Registering this
         // all the time would also reopen the app at the next sign-in if "restart apps" is on in Windows.
         if (lParam & ENDSESSION_CLOSEAPP) {
@@ -2821,6 +3607,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
         nullptr, nullptr, hInst, nullptr);
     if (!g.hwnd) return 1;
     g.dpi = GetDpiForWindow(g.hwnd) / 96.0f;
+    ImmAssociateContext(g.hwnd, nullptr);  // letter shortcuts must work in Hangul mode too
     CreateFonts();
     LoadSettings();
     BOOL noAnim = TRUE;  // hide/show instantly so captures never contain a fading viewer window
