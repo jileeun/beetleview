@@ -1103,9 +1103,25 @@ static void FillNotice(D2D1_RECT_F r, float radius) {
     g.rt->DrawRoundedRectangle(D2D1::RoundedRect(r, radius, radius), g.brush.Get(), std::max(1.0f, g.dpi));
 }
 
+// Shows through the transparent parts of the image drawn over it.
+static void DrawCheckerboard(D2D1_RECT_F r) {
+    const uint32_t a = 0xFF000000 | theme::kCheck1, b = 0xFF000000 | theme::kCheck2, px[] = { a, b, b, a };
+    ComPtr<ID2D1Bitmap> tile;
+    ComPtr<ID2D1BitmapBrush> brush;
+    if (FAILED(g.rt->CreateBitmap(D2D1::SizeU(2, 2), px, 8, D2D1::BitmapProperties(
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.0f, 96.0f), &tile)) ||
+        FAILED(g.rt->CreateBitmapBrush(tile.Get(), D2D1::BitmapBrushProperties(D2D1_EXTEND_MODE_WRAP, D2D1_EXTEND_MODE_WRAP,
+            D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR), &brush)))
+        return;
+    const float cell = std::round(10 * g.dpi);
+    brush->SetTransform(D2D1::Matrix3x2F::Scale(cell, cell) * D2D1::Matrix3x2F::Translation(std::round(r.left), std::round(r.top)));
+    g.rt->FillRectangle(r, brush.Get());
+}
+
 static void DrawImage() {
     if (!g.bitmap) return;
     D2D1_RECT_F dst = D2D1::RectF(g.offX, g.offY, g.offX + g.imgW * g.scale, g.offY + g.imgH * g.scale);
+    DrawCheckerboard(dst);
     bool pixelated = g.scale >= 2.0f;
     if (g.dc) {
         g.dc->DrawBitmap(g.bitmap.Get(), &dst, 1.0f,

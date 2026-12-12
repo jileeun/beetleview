@@ -18,6 +18,8 @@ constexpr uint32_t kInk = 0x3A2E26;       // text
 constexpr uint32_t kInkSoft = 0x7D6C5B;   // secondary text
 constexpr uint32_t kDisabled = 0xB9AB97;
 constexpr uint32_t kTrack = 0xD9CAB0;     // empty part of a progress bar
+constexpr uint32_t kCheck1 = 0xCABDAA;   // checkerboard behind transparent images: white and dark both show up
+constexpr uint32_t kCheck2 = 0xB9AB97;
 constexpr uint32_t kError = 0xB3402F;
 
 constexpr COLORREF Gdi(uint32_t c) { return RGB((c >> 16) & 255, (c >> 8) & 255, c & 255); }
