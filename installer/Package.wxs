@@ -17,7 +17,10 @@
            Scope="perMachine">
     <SummaryInformation Description="BeetleView - 이미지 · GIF · 동영상 뷰어와 화면 캡처 · 녹화" />
 
-    <MajorUpgrade AllowSameVersionUpgrades="yes"
+    <!-- afterInstallInitialize: removing the old version is part of the transaction, so cancelling or failing
+         halfway through an upgrade brings it back. -->
+    <MajorUpgrade Schedule="afterInstallInitialize"
+                  AllowSameVersionUpgrades="yes"
                   DowngradeErrorMessage="더 새로운 버전의 BeetleView가 이미 설치되어 있습니다." />
     <MediaTemplate EmbedCab="yes" />
 
