@@ -49,11 +49,21 @@
       </DirectorySearch>
     </Property>
 
+    <!-- On uninstall (not upgrade) the app removes its own "start with Windows" entry of the current user. -->
+    <CustomAction Id="UninstallCleanup" FileRef="BeetleViewExe" ExeCommand="--uninstall-cleanup"
+                  Execute="deferred" Impersonate="yes" Return="ignore" />
+    <CustomAction Id="UninstallCleanupRollback" FileRef="BeetleViewExe" ExeCommand="--uninstall-rollback"
+                  Execute="rollback" Impersonate="yes" Return="ignore" />
+    <InstallExecuteSequence>
+      <Custom Action="UninstallCleanupRollback" Before="UninstallCleanup" Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="UninstallCleanup" Before="RemoveFiles" Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+    </InstallExecuteSequence>
+
     <Feature Id="Main" Title="BeetleView">
       <Component Id="BeetleViewExe" Directory="INSTALLFOLDER">
         <File Id="BeetleViewExe" Source="$(var.ExePath)" KeyPath="yes" />
       </Component>
-      <!-- Start menu shortcut: own component with an HKCU key path (ICE43/ICE57). -->
+      <!-- Start menu shortcut: own component; ICE38/ICE43/ICE57 require an HKCU key path (HKLM fails validation). -->
       <Component Id="StartMenuShortcut" Directory="ProgramMenuFolder">
         <Shortcut Id="StartMenuShortcut"
                   Name="BeetleView (비틀뷰)"
