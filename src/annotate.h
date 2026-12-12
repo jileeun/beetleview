@@ -50,6 +50,9 @@ public:
     void SetImage(IWICBitmap* image, POINT origin) { cur_.image = image; cur_.origin = origin; }
     IWICBitmap* Image() const { return cur_.image.Get(); }
     POINT Origin() const { return cur_.origin; }
+    // Identifies the last crop in effect; 0 = none. Call MarkCropped() after Change().
+    void MarkCropped() { cur_.cropRev = cur_.rev; }
+    unsigned CropRev() const { return cur_.cropRev; }
     // Highest number marker that became part of the image, so that counting goes on after it.
     void SetLastNumber(int n) { cur_.lastNumber = n; }
     int LastNumber() const { return cur_.lastNumber; }
@@ -65,6 +68,7 @@ private:
         POINT origin{};
         bool viewOnly = false;
         int lastNumber = 0;
+        unsigned cropRev = 0;
         unsigned rev = 0;  // identifies the content, so undoing back to the saved state is not "dirty"
     };
     State cur_;
