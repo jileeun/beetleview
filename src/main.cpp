@@ -175,7 +175,7 @@ private:
 // ---------------------------------------------------------------------------
 // Application state
 // ---------------------------------------------------------------------------
-enum class EditDrag { None, Draw, Move, Grip };
+enum class EditDrag { None, Draw, Move, Grip, Crop };
 
 struct App {
     HWND hwnd = nullptr;
@@ -253,6 +253,17 @@ struct App {
     unsigned nudgeRev = 0;           // doc revision made by the last arrow key move (0 = none)
     annotate::Tool tool = annotate::Tool::Rect;
     int selItem = -1;                // selected annotation
+    // Cropping: `image` is the cropped one from then on; undo goes back through doc.Image() to `original`.
+    ComPtr<IWICBitmap> original;     // set once something was cropped
+    POINT origin{};                  // corner of `image` in `original`
+    annotate::Tool toolBeforeCrop = annotate::Tool::Rect;
+    bool cropSet = false;            // an area is marked
+    RECT crop{};                     // image pixels
+    bool cropSetBefore = false;      // state when the drag started
+    RECT cropBefore{};
+    bool cropButtonPressed = false;  // by the last click
+    int cropGrab = 0;                // CROP_... parts being dragged
+    D2D1_POINT_2F cropAnchor{};
     int hotButton = -1;              // toolbar button under the mouse
     EditDrag editDrag = EditDrag::None;
     annotate::Item draft;            // shape being drawn
@@ -384,6 +395,7 @@ static bool HasMediaBar() {
 static float EditBarHeight();  // 0 unless editing
 static void EndTextEdit(bool keep);
 static void ShowToast(const std::wstring& text);
+static bool FinishInput();
 static void InPlaceSave();
 static void InPlaceCopy();
 static void InPlaceCancel();
@@ -849,6 +861,10 @@ static void CloseMedia() {
     g.bitmap.Reset();
     g.image.Reset();
     g.pixels.SetImage(nullptr);
+    g.original.Reset();
+    g.origin = {};
+    g.cropSet = false;
+    if (g.tool == annotate::Tool::Crop) g.tool = g.toolBeforeCrop;
     g.gifDecoder.Reset();
     g.gifStream.Reset();
     g.gifData.clear();
@@ -1096,7 +1112,7 @@ static const wchar_t* kHelpText =
     L"화면 캡처  PrtSc 전체 · Alt+PrtSc 활성 창 · Shift+PrtSc 영역\n"
     L"화면 녹화  Ctrl+R 영역 녹화  ·  녹화 중: F9 중지 · Shift+F9 일시정지\n"
     L"창을 닫아도 트레이에 남아 캡처 단축키 동작  ·  종료  트레이 아이콘 우클릭 → 종료\n"
-    L"이미지 편집  E  (도형 · 화살표 · 형광펜 · 글씨 · 번호 · 모자이크)\n"
+    L"이미지 편집  E  (도형 · 화살표 · 형광펜 · 글씨 · 번호 · 모자이크 · 자르기)\n"
     L"밖으로 사본 보내기  이미지를 끌어다 놓기 (편집 중에는 도구 막대의 공유 버튼을 끌기)\n"
     L"클립보드 복사  Ctrl+C  ·  저장  Ctrl+S  ·  처음 화면  Ctrl+N  ·  메뉴  우클릭\n"
     L"도움말  F1";
@@ -1922,7 +1938,7 @@ static bool CurrentImageSource(ComPtr<IWICBitmapSource>& out) {
 
 static void CopyCurrentImage() {
     if (g.inplace.on) return InPlaceCopy();
-    EndTextEdit(true);
+    if (!FinishInput()) return;
     ComPtr<IWICBitmapSource> src;
     if (!CurrentImageSource(src)) {
         ShowToast(L"복사할 이미지가 없습니다.");
@@ -2007,7 +2023,7 @@ static bool SaveWithDialog(IWICBitmapSource* src, std::wstring& savedPath) {
 
 static void SaveAsDialog() {
     if (g.inplace.on) return InPlaceSave();
-    EndTextEdit(true);
+    if (!FinishInput()) return;
     ComPtr<IWICBitmapSource> src;
     if (!CurrentImageSource(src)) {
         ShowToast(L"저장할 이미지가 없습니다.");
@@ -2181,7 +2197,7 @@ static const uint32_t kEditColors[] = { 0xE53935, 0xFFC107, 0x43A047, 0x1E88E5, 
 constexpr int kEditColorCount = static_cast<int>(ARRAYSIZE(kEditColors));
 constexpr int kEditSizeCount = 3;
 
-// Toolbar buttons: tools are 0..9, then these.
+// Toolbar buttons: tools are 0..10, then these.
 enum : int { EB_COLOR = 20, EB_SIZE = 40, EB_UNDO = 50, EB_REDO, EB_DELETE, EB_DRAG, EB_COPY, EB_SAVE, EB_CLOSE };
 
 struct EditButton {
@@ -2193,7 +2209,7 @@ struct EditButton {
 // screen, next to the capture. Returns the area of the bar.
 static RECT LayoutEditBar(std::vector<EditButton>* out) {
     static const int groups[][annotate::kToolCount + 1] = {
-        { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, -1 },
+        { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, -1 },
         { EB_COLOR, EB_COLOR + 1, EB_COLOR + 2, EB_COLOR + 3, EB_COLOR + 4, EB_COLOR + 5, -1 },
         { EB_SIZE, EB_SIZE + 1, EB_SIZE + 2, -1 },
         { EB_UNDO, EB_REDO, EB_DELETE, -1 },
@@ -2264,7 +2280,9 @@ static D2D1_POINT_2F ToImage(int x, int y, bool clamp) {
 static float EditSizeFor(Tool t) {
     if (t == Tool::Mosaic) {  // not by zoom: a bigger size must always hide more than a smaller one chosen earlier
         static const float block[] = { 10, 16, 28 };
-        return std::round(block[g.set.editSize] * std::max(1.0f, std::max(g.imgW, g.imgH) / 1920.0f));
+        UINT w = g.imgW, h = g.imgH;
+        if (g.original) g.original->GetSize(&w, &h);  // cropping doesn't make the blocks finer
+        return std::round(block[g.set.editSize] * std::max(1.0f, std::max(w, h) / 1920.0f));
     }
     static const float stroke[] = { 2.5f, 4.5f, 8 }, marker[] = { 12, 20, 32 }, text[] = { 18, 28, 44 }, number[] = { 24, 34, 50 };
     const float* s = t == Tool::Marker ? marker : t == Tool::Text ? text : t == Tool::Number ? number : stroke;
@@ -2427,6 +2445,199 @@ static void StartTextEdit(D2D1_POINT_2F pos, int index) {
     Invalidate();
 }
 
+// --- Cropping ---
+enum : int { CROP_LEFT = 1, CROP_TOP = 2, CROP_RIGHT = 4, CROP_BOTTOM = 8, CROP_MOVE = 16, CROP_NEW = 32 };
+
+static void LeaveCropTool() {
+    g.cropSet = false;
+    if (g.tool != Tool::Crop) return;
+    g.tool = g.toolBeforeCrop;
+    g.toast.clear();  // the instructions
+}
+
+// After cropping, undo or redo: shows the image that belongs to the current state, keeping it in place.
+static void SyncDocImage() {
+    IWICBitmap* want = g.doc.Image() ? g.doc.Image() : g.original.Get();
+    if (!want || want == g.image.Get()) return;
+    g.image = want;
+    g.image->GetSize(&g.imgW, &g.imgH);
+    g.bitmap.Reset();
+    g.cropSet = false;
+    const POINT o = g.doc.Origin();
+    g.offX += (o.x - g.origin.x) * g.scale;
+    g.offY += (o.y - g.origin.y) * g.scale;
+    g.origin = o;
+    if (g.inplace.on) {
+        const LONG x = std::lround(g.offX), y = std::lround(g.offY);
+        g.inplace.area = { x, y, x + static_cast<LONG>(g.imgW), y + static_cast<LONG>(g.imgH) };
+    } else if (g.fit) {
+        FitView();
+    }
+}
+
+static bool ApplyCrop() {
+    if (!g.cropSet || !g.image) return true;
+    const RECT r = g.crop;
+    const int w = r.right - r.left, h = r.bottom - r.top;
+    if (w != static_cast<int>(g.imgW) || h != static_cast<int>(g.imgH)) {
+        ComPtr<IWICBitmap> bmp;
+        if (FAILED(g.wic->CreateBitmapFromSourceRect(g.image.Get(), r.left, r.top, w, h, &bmp))) {
+            ShowToast(L"이미지를 자르지 못했습니다.");
+            return false;
+        }
+        if (!g.original) g.original = g.image;
+        auto& items = g.doc.Change();
+        for (auto& it : items) annotate::Offset(it, static_cast<float>(-r.left), static_cast<float>(-r.top));
+        items.erase(std::remove_if(items.begin(), items.end(), [&](const annotate::Item& it) {  // cut off completely
+            const D2D1_RECT_F b = annotate::Bounds(EditGfx(), it);
+            const float m = it.type == Tool::Arrow ? it.size * 2.5f + 2 : 0;  // the head is wider than the line
+            return b.right + m <= 0 || b.bottom + m <= 0 || b.left - m >= w || b.top - m >= h;
+        }), items.end());
+        g.doc.SetImage(bmp.Get(), { g.origin.x + r.left, g.origin.y + r.top });
+        g.selItem = -1;
+        SyncDocImage();
+    }
+    LeaveCropTool();
+    EditChanged();
+    return true;
+}
+
+// Before saving, copying or dragging out: what is being typed or marked counts as done. Returns false if the
+// crop failed: the parts to be cut off must not get out then.
+static bool FinishInput() {
+    EndTextEdit(true);
+    return !g.edit || g.tool != Tool::Crop || ApplyCrop();
+}
+
+static D2D1_RECT_F CropOnScreen() {
+    return { g.offX + g.crop.left * g.scale, g.offY + g.crop.top * g.scale, g.offX + g.crop.right * g.scale, g.offY + g.crop.bottom * g.scale };
+}
+
+// "Crop" and "cancel" next to the marked area: below, above or inside it, clear of the toolbar.
+static void CropButtons(RECT out[2]) {
+    const D2D1_RECT_F c = CropOnScreen();
+    RECT view = g.inplace.on ? g.inplace.mon : ClientRect();
+    if (!g.inplace.on) view.top = static_cast<LONG>(EditBarHeight());
+    const int w = static_cast<int>(112 * g.dpi), h = static_cast<int>(32 * g.dpi), gap = static_cast<int>(6 * g.dpi);
+    const int total = w * 2 + gap, dist = static_cast<int>(10 * g.dpi);
+    const int x = std::clamp<int>(static_cast<int>(c.right) - total, view.left, std::max<int>(view.left, view.right - total));
+    const RECT bar = LayoutEditBar(nullptr);
+    const int ys[] = { static_cast<int>(c.bottom) + dist, static_cast<int>(c.top) - dist - h,
+        std::min<int>(static_cast<int>(c.bottom), view.bottom) - dist - h, static_cast<int>(bar.top) - dist - h,
+        static_cast<int>(bar.bottom) + dist };
+    int y = ys[2];
+    for (int cand : ys) {
+        const RECT box{ x, cand, x + total, cand + h };
+        RECT overlap{};
+        if (cand >= view.top && cand + h <= view.bottom && !IntersectRect(&overlap, &box, &bar)) {
+            y = cand;
+            break;
+        }
+    }
+    out[0] = { x, y, x + w, y + h };
+    out[1] = { x + w + gap, y, x + total, y + h };
+}
+
+static int CropButtonAt(int x, int y) {
+    if (!g.cropSet || g.editDrag != EditDrag::None) return -1;
+    RECT b[2];
+    CropButtons(b);
+    return PtInRect(&b[0], { x, y }) ? 0 : PtInRect(&b[1], { x, y }) ? 1 : -1;
+}
+
+static int CropHit(int x, int y) {
+    if (!g.cropSet) return CROP_NEW;
+    const D2D1_RECT_F c = CropOnScreen();
+    const float tol = 8 * g.dpi, tx = std::min(tol, (c.right - c.left) / 4), ty = std::min(tol, (c.bottom - c.top) / 4);
+    if (x < c.left - tol || x > c.right + tol || y < c.top - tol || y > c.bottom + tol) return CROP_NEW;
+    int hit = 0;
+    if (x < c.left + tx) hit |= CROP_LEFT;
+    else if (x > c.right - tx) hit |= CROP_RIGHT;
+    if (y < c.top + ty) hit |= CROP_TOP;
+    else if (y > c.bottom - ty) hit |= CROP_BOTTOM;
+    return hit ? hit : CROP_MOVE;
+}
+
+static void MoveCrop(const RECT& from, int dx, int dy) {
+    dx = std::clamp<int>(dx, -from.left, static_cast<int>(g.imgW) - from.right);
+    dy = std::clamp<int>(dy, -from.top, static_cast<int>(g.imgH) - from.bottom);
+    g.crop = { from.left + dx, from.top + dy, from.right + dx, from.bottom + dy };
+}
+
+static void CropDrag(D2D1_POINT_2F raw) {
+    const LONG W = static_cast<LONG>(g.imgW), H = static_cast<LONG>(g.imgH);
+    const RECT& from = g.cropBefore;
+    if (g.cropGrab == CROP_NEW) {
+        const D2D1_POINT_2F a = g.cropAnchor;
+        D2D1_POINT_2F b = raw;
+        if (GetKeyState(VK_SHIFT) < 0) {  // a square, no bigger than the room there is
+            const float d = std::min({ std::max(std::fabs(raw.x - a.x), std::fabs(raw.y - a.y)), raw.x < a.x ? a.x : W - a.x, raw.y < a.y ? a.y : H - a.y });
+            b = { a.x + std::copysign(d, raw.x - a.x), a.y + std::copysign(d, raw.y - a.y) };
+        }
+        RECT r{ std::lround(std::min(a.x, b.x)), std::lround(std::min(a.y, b.y)), std::lround(std::max(a.x, b.x)), std::lround(std::max(a.y, b.y)) };
+        const RECT all{ 0, 0, W, H };
+        g.cropSet = IntersectRect(&g.crop, &r, &all) != FALSE;
+        return;
+    }
+    const int dx = std::lround(raw.x - g.cropAnchor.x), dy = std::lround(raw.y - g.cropAnchor.y);
+    if (g.cropGrab == CROP_MOVE) return MoveCrop(from, dx, dy);
+    if (g.cropGrab & CROP_LEFT) g.crop.left = std::clamp<LONG>(from.left + dx, 0, from.right - 1);
+    if (g.cropGrab & CROP_RIGHT) g.crop.right = std::clamp<LONG>(from.right + dx, from.left + 1, W);
+    if (g.cropGrab & CROP_TOP) g.crop.top = std::clamp<LONG>(from.top + dy, 0, from.bottom - 1);
+    if (g.cropGrab & CROP_BOTTOM) g.crop.bottom = std::clamp<LONG>(from.bottom + dy, from.top + 1, H);
+    const bool corner = (g.cropGrab & (CROP_LEFT | CROP_RIGHT)) && (g.cropGrab & (CROP_TOP | CROP_BOTTOM));
+    if (corner && GetKeyState(VK_SHIFT) < 0) {
+        const bool l = (g.cropGrab & CROP_LEFT) != 0, t = (g.cropGrab & CROP_TOP) != 0;
+        const LONG d = std::min({ std::max(g.crop.right - g.crop.left, g.crop.bottom - g.crop.top), l ? from.right : W - from.left,
+            t ? from.bottom : H - from.top });
+        (l ? g.crop.left : g.crop.right) = l ? from.right - d : from.left + d;
+        (t ? g.crop.top : g.crop.bottom) = t ? from.bottom - d : from.top + d;
+    }
+}
+
+static void DrawCrop() {
+    if (!g.edit || g.tool != Tool::Crop || !g.cropSet) return;
+    const D2D1_RECT_F c = CropOnScreen();
+    const D2D1_RECT_F img = D2D1::RectF(g.offX, g.offY, g.offX + g.imgW * g.scale, g.offY + g.imgH * g.scale);
+    const D2D1::ColorF shade(0, 0, 0, 0.55f);
+    g.rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);  // no seams between the parts
+    FillBox({ img.left, img.top, img.right, c.top }, shade);
+    FillBox({ img.left, c.bottom, img.right, img.bottom }, shade);
+    FillBox({ img.left, c.top, c.left, c.bottom }, shade);
+    FillBox({ c.right, c.top, img.right, c.bottom }, shade);
+    g.rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    g.brush->SetColor(D2D1::ColorF(theme::kGold));
+    g.rt->DrawRectangle(c, g.brush.Get(), 2 * g.dpi);
+    const float xs[] = { c.left, (c.left + c.right) / 2, c.right }, ys[] = { c.top, (c.top + c.bottom) / 2, c.bottom };
+    for (int i = 0; i < 9; ++i) {
+        if (i == 4 || (i % 3 == 1 && c.right - c.left < 40 * g.dpi) || (i / 3 == 1 && c.bottom - c.top < 40 * g.dpi)) continue;
+        const D2D1_ELLIPSE e = D2D1::Ellipse({ xs[i % 3], ys[i / 3] }, 5 * g.dpi, 5 * g.dpi);
+        g.brush->SetColor(D2D1::ColorF(theme::kPearl));
+        g.rt->FillEllipse(e, g.brush.Get());
+        g.brush->SetColor(D2D1::ColorF(theme::kGold));
+        g.rt->DrawEllipse(e, g.brush.Get(), 1.5f * g.dpi);
+    }
+    const std::wstring size = std::to_wstring(g.crop.right - g.crop.left) + L" × " + std::to_wstring(g.crop.bottom - g.crop.top);
+    const float lw = 110 * g.dpi, lh = 24 * g.dpi, top = g.inplace.on ? static_cast<float>(g.inplace.mon.top) : EditBarHeight();
+    const float ly = c.top - lh - 8 * g.dpi >= top ? c.top - lh - 8 * g.dpi : c.top + 8 * g.dpi;
+    const D2D1_RECT_F label = D2D1::RectF(c.left, ly, c.left + lw, ly + lh);
+    FillNotice(label, 4 * g.dpi);
+    DrawLabel(size, g.fontUiCenter.Get(), label, D2D1::ColorF(theme::kInk));
+    if (g.editDrag != EditDrag::None) return;  // out of the way while dragging
+    RECT b[2];
+    CropButtons(b);
+    for (int i = 0; i < 2; ++i) {
+        const D2D1_RECT_F r = D2D1::RectF(static_cast<float>(b[i].left), static_cast<float>(b[i].top), static_cast<float>(b[i].right),
+            static_cast<float>(b[i].bottom));
+        FillNotice(r, 4 * g.dpi);
+        if (i == 0) {
+            g.brush->SetColor(D2D1::ColorF(theme::kFern));
+            g.rt->FillRoundedRectangle(D2D1::RoundedRect(r, 4 * g.dpi, 4 * g.dpi), g.brush.Get());
+        }
+        DrawLabel(i == 0 ? L"자르기 (Enter)" : L"취소 (Esc)", g.fontUiCenter.Get(), r, D2D1::ColorF(i == 0 ? theme::kPearl : theme::kInk));
+    }
+}
+
 // --- Commands ---
 static void SetEditMode(bool on) {
     if (on && (g.kind != MediaKind::Image || !g.image || !g.errorText.empty())) {
@@ -2434,6 +2645,7 @@ static void SetEditMode(bool on) {
         return;
     }
     EndTextEdit(true);
+    LeaveCropTool();
     g.edit = on;
     g.selItem = g.hotButton = -1;
     g.editDrag = EditDrag::None;
@@ -2444,7 +2656,7 @@ static void SetEditMode(bool on) {
 // Ctrl+S while editing: our own captures are updated in place, anything else goes through "save as".
 static void SaveEdits() {
     if (g.inplace.on) return InPlaceSave();
-    EndTextEdit(true);
+    if (!FinishInput()) return;
     if (!ShowingOwnCapture()) {
         SaveAsDialog();
         return;
@@ -2478,6 +2690,7 @@ static void EditUndo(bool redo) {
     if (redo) g.doc.Redo();
     else g.doc.Undo();
     g.selItem = -1;
+    SyncDocImage();
     EditChanged();
 }
 
@@ -2516,6 +2729,14 @@ static void EditPress(int id) {
     case EB_SAVE: SaveEdits(); break;
     case EB_CLOSE: g.inplace.on ? InPlaceCancel() : SetEditMode(false); break;
     default:
+        if (id == static_cast<int>(Tool::Crop)) {
+            if (g.tool != Tool::Crop) {
+                g.toolBeforeCrop = g.tool;
+                ShowToast(L"남길 부분을 끌어서 지정하세요. Enter: 자르기  ·  Esc: 취소  ·  Shift: 정사각형");
+            }
+        } else {
+            g.cropSet = false;
+        }
         g.tool = static_cast<Tool>(id);
         g.selItem = -1;
         EditChanged();
@@ -2527,6 +2748,8 @@ static void EditPress(int id) {
 // Returns false when the viewer should handle the press (dragging the image).
 static bool EditDown(int x, int y, bool dbl) {
     if (!g.edit) return false;
+    if (dbl && g.cropButtonPressed) return true;  // the other half belongs to a button that is gone now
+    g.cropButtonPressed = false;
     const int btn = EditButtonAt(x, y);
     if (btn == EB_DRAG) {
         POINT pt{ x, y };
@@ -2549,6 +2772,27 @@ static bool EditDown(int x, int y, bool dbl) {
     const D2D1_POINT_2F raw = ToImage(x, y, false), p = ToImage(x, y, true);
     const bool onImage = raw.x == p.x && raw.y == p.y;
     const float tol = 6 * g.dpi / g.scale;
+    if (g.tool == Tool::Crop) {
+        const int b = CropButtonAt(x, y), hit = CropHit(x, y);
+        g.cropButtonPressed = b >= 0;
+        if (b == 0 || (dbl && hit == CROP_MOVE)) {
+            ApplyCrop();
+        } else if (b == 1) {
+            LeaveCropTool();
+            EditChanged();
+        } else {
+            g.cropGrab = hit;
+            g.cropSetBefore = g.cropSet;
+            g.cropBefore = g.crop;
+            g.cropAnchor = hit == CROP_NEW ? p : raw;
+            g.editDrag = EditDrag::Crop;
+            g.dragRecorded = false;
+            g.dragLast = raw;
+            SetCapture(g.hwnd);
+            Invalidate();
+        }
+        return true;
+    }
     if (g.tool == Tool::Select) {
         if (ValidSelection()) {
             const auto grips = annotate::Grips(items[g.selItem]);
@@ -2629,7 +2873,12 @@ static bool EditMove(int x, int y) {
         return false;
     }
     const D2D1_POINT_2F raw = ToImage(x, y, false), p = ToImage(x, y, true);
-    if (g.editDrag == EditDrag::Draw) {
+    if (g.editDrag == EditDrag::Crop) {
+        // A plain click (also the first one of a double click) changes nothing.
+        if (!g.dragRecorded && std::hypot(raw.x - g.dragLast.x, raw.y - g.dragLast.y) * g.scale <= 4) return true;
+        g.dragRecorded = true;
+        CropDrag(raw);
+    } else if (g.editDrag == EditDrag::Draw) {
         if (g.draft.type == Tool::Pen || g.draft.type == Tool::Marker) g.draft.pts.push_back(p);
         else g.draft.pts[1] = Constrain(g.draft.type, g.draft.pts[0], p);
     } else if (ValidSelection()) {
@@ -2653,7 +2902,12 @@ static void EditUp(bool keep) {
     if (g.editDrag == EditDrag::None) return;
     const EditDrag was = g.editDrag;
     g.editDrag = EditDrag::None;
-    if (was == EditDrag::Draw) {
+    if (was == EditDrag::Crop) {
+        if (!keep || !g.cropSet) {
+            g.cropSet = g.cropSetBefore;
+            g.crop = g.cropBefore;
+        }
+    } else if (was == EditDrag::Draw) {
         const bool stroke = g.draft.type == Tool::Pen || g.draft.type == Tool::Marker;
         const bool big = stroke || std::hypot(g.draft.pts[1].x - g.draft.pts[0].x, g.draft.pts[1].y - g.draft.pts[0].y) * g.scale > 3;
         if (keep && big) g.doc.Change().push_back(g.draft);
@@ -2683,7 +2937,16 @@ static bool EditKey(WPARAM vk) {
         else if (ctrl) SaveEdits();
         return true;
     case VK_DELETE: DeleteSelected(); return true;
+    case VK_RETURN:
+        ApplyCrop();  // does nothing without a marked area
+        return true;  // a held Enter must not go on to toggle full screen
     case VK_LEFT: case VK_RIGHT: case VK_UP: case VK_DOWN: {
+        if (g.tool == Tool::Crop && g.cropSet) {
+            const int s = shift ? 10 : 1;
+            MoveCrop(RECT(g.crop), vk == VK_LEFT ? -s : vk == VK_RIGHT ? s : 0, vk == VK_UP ? -s : vk == VK_DOWN ? s : 0);
+            Invalidate();
+            return true;
+        }
         if (!ValidSelection()) return false;
         // Moves in a row are one undo step: a held key would push everything else out of the history.
         const bool more = g.nudgeRev && g.nudgeRev == g.doc.Rev() && g.nudgeItem == g.selItem;
@@ -2697,6 +2960,7 @@ static bool EditKey(WPARAM vk) {
     case VK_ESCAPE:
         if (g.showHelp) return false;
         if (ValidSelection()) g.selItem = -1;
+        else if (g.tool == Tool::Crop) LeaveCropTool();
         else if (g.inplace.on) { InPlaceCancel(); return true; }
         else if (g.tool != Tool::Select) g.tool = Tool::Select;
         else SetEditMode(false);
@@ -2709,7 +2973,12 @@ static bool EditKey(WPARAM vk) {
 static HCURSOR EditCursor(int x, int y) {
     LPCWSTR id = IDC_ARROW;
     if (!InEditBar(x, y)) {
-        if (g.tool == Tool::Text) id = IDC_IBEAM;
+        if (g.tool == Tool::Crop) {
+            const int h = CropButtonAt(x, y) >= 0 ? 0 : g.editDrag == EditDrag::Crop ? g.cropGrab : CropHit(x, y);
+            id = h == 0 ? IDC_ARROW : h == CROP_NEW ? IDC_CROSS : h == CROP_MOVE ? IDC_SIZEALL
+               : h == CROP_LEFT || h == CROP_RIGHT ? IDC_SIZEWE : h == CROP_TOP || h == CROP_BOTTOM ? IDC_SIZENS
+               : h == (CROP_LEFT | CROP_TOP) || h == (CROP_RIGHT | CROP_BOTTOM) ? IDC_SIZENWSE : IDC_SIZENESW;
+        } else if (g.tool == Tool::Text) id = IDC_IBEAM;
         else if (g.tool != Tool::Select) id = IDC_CROSS;
         else if (g.editDrag != EditDrag::None || annotate::HitTest(EditGfx(), g.doc.Items(), ToImage(x, y, false), 6 * g.dpi / g.scale) >= 0)
             id = IDC_SIZEALL;
@@ -2749,7 +3018,7 @@ static void DrawAnnotations() {
 }
 
 static std::wstring EditButtonName(int id) {
-    static const wchar_t* tools[] = { L"선택 · 이동", L"사각형", L"원", L"화살표", L"선", L"펜", L"형광펜", L"글씨", L"번호", L"모자이크" };
+    static const wchar_t* tools[] = { L"선택 · 이동", L"사각형", L"원", L"화살표", L"선", L"펜", L"형광펜", L"글씨", L"번호", L"모자이크", L"자르기" };
     static const wchar_t* colors[] = { L"빨강", L"노랑", L"초록", L"파랑", L"검정", L"하양" };
     static const wchar_t* sizes[] = { L"가늘게 · 작게", L"보통", L"굵게 · 크게" };
     if (id >= 0 && id < annotate::kToolCount) return tools[id];
@@ -2829,9 +3098,10 @@ static void DrawEditBar() {
                 break;
             }
             case Tool::Number: it.number = 1; it.size = 19 * u; it.pts = { { cx, cy } }; break;
-            case Tool::Mosaic: break;
+            case Tool::Mosaic: case Tool::Crop: break;
             }
-            if (it.type == Tool::Select) DrawLabel(L"\xE8B0", g.fontIcon.Get(), r, D2D1::ColorF(ink));
+            if (it.type == Tool::Crop) DrawLabel(L"\xE7A8", g.fontIcon.Get(), r, D2D1::ColorF(ink));
+            else if (it.type == Tool::Select) DrawLabel(L"\xE8B0", g.fontIcon.Get(), r, D2D1::ColorF(ink));
             else if (it.type == Tool::Mosaic) {  // blocks in different shades
                 static const uint32_t grey[] = { 0xD8CDBE, 0x5C4E42, 0xA3927F, 0x7A6A5B, 0xF8F2E8, 0x4A3D33, 0x94836F, 0x6A5B4D, 0xD8CDBE };
                 const float c = std::round(5.5f * u), x0 = std::round(cx - c * 1.5f), y0 = std::round(cy - c * 1.5f);
@@ -2877,6 +3147,7 @@ static bool ResolveUnsaved() {
     }
     if (r == IDCANCEL) return false;
     if (r == IDYES) {
+        if (!FinishInput()) return false;
         ComPtr<IWICBitmap> bmp;
         if (FAILED(ImageToSave(bmp))) {
             ShowToast(L"편집한 이미지를 만들지 못했습니다.");
@@ -2908,6 +3179,7 @@ static bool SaveUnsavedQuietly() {
     };
     EndTextEdit(true);
     if ((g.unsaved && g.image) || EditsUnsaved()) {  // edits go to a new file, the original stays
+        FinishInput();
         ComPtr<IWICBitmap> bmp;
         if (SUCCEEDED(ImageToSave(bmp)) && save(bmp.Get())) {
             g.unsaved = false;
@@ -3092,7 +3364,7 @@ static void InPlaceEnd(const std::wstring& saved) {
 }
 
 static void InPlaceSave() {
-    EndTextEdit(true);
+    if (!FinishInput()) return;
     ComPtr<IWICBitmap> bmp;
     if (FAILED(ImageToSave(bmp))) {
         ShowToast(L"편집한 이미지를 만들지 못했습니다.");
@@ -3109,7 +3381,7 @@ static void InPlaceSave() {
 }
 
 static void InPlaceCopy() {
-    EndTextEdit(true);
+    if (!FinishInput()) return;
     ComPtr<IWICBitmap> bmp;
     if (FAILED(ImageToSave(bmp)) || FAILED(CopyImageToClipboard(bmp.Get()))) {
         ShowToast(L"클립보드에 복사하지 못했습니다.");
@@ -3121,7 +3393,7 @@ static void InPlaceCopy() {
 
 static void InPlaceCancel() {
     EndTextEdit(true);
-    if (!g.doc.Empty()) {
+    if (g.doc.Rev() != 0) {
         ModalScope modal;
         if (MessageBoxW(g.hwnd, L"편집한 내용을 버리고 캡처를 취소할까요?", kAppName, MB_YESNO | MB_ICONQUESTION) != IDYES) return;
     }
@@ -3177,7 +3449,7 @@ static std::wstring FileToDrag(bool& temporary) {
 // Runs the drag while the mouse button is down. When editing on the screen, the window gets out of the way,
 // and a successful drop ends the capture.
 static void DragOut() {
-    EndTextEdit(true);
+    if (!FinishInput()) return;
     bool temporary = false;
     const std::wstring path = FileToDrag(temporary);
     const auto discard = [&] {
@@ -3515,7 +3787,7 @@ static void ShowContextMenu(POINT pt, bool tray = false) {
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(recOpt), L"녹화 옵션");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING | (g.edit ? MF_CHECKED : 0) | (g.kind == MediaKind::Image ? imageFlag : MF_GRAYED), ID_EDIT,
-        L"이미지 편집 (도형 · 글씨 · 모자이크)\tE");
+        L"이미지 편집 (도형 · 글씨 · 모자이크 · 자르기)\tE");
     AppendMenuW(menu, MF_STRING | imageFlag, ID_COPY, L"클립보드에 복사\tCtrl+C");
     AppendMenuW(menu, MF_STRING | imageFlag, ID_SAVEAS, L"다른 이름으로 저장...\tCtrl+S");
     AppendMenuW(menu, MF_STRING | (g.fileIndex >= 0 ? 0 : MF_GRAYED), ID_REVEAL, L"파일이 있는 폴더 열기");
@@ -3682,6 +3954,7 @@ static void OnPaint() {
             if (g.inplace.on) DrawInPlaceBackdrop();
             DrawImage();
             DrawAnnotations();
+            DrawCrop();
             if (g.edit) DrawEditBar();
             if (g.kind == MediaKind::Gif) DrawMediaBar();
         } else if (g.kind == MediaKind::Video) {
