@@ -34,6 +34,7 @@
 #include "duration.h"
 #include "recorder.h"
 #include "theme.h"
+#include "trim.h"
 #include "version.h"
 
 #include <algorithm>
@@ -41,6 +42,8 @@
 #include <cstdint>
 #include <filesystem>
 #include <string>
+#include <system_error>
+#include <thread>
 #include <vector>
 
 #pragma comment(lib, "d2d1.lib")
@@ -76,6 +79,7 @@ constexpr UINT WM_APP_VIDEO_DBLCLK = WM_APP + 3;
 constexpr UINT WM_APP_OPEN_PENDING = WM_APP + 4;  // open g.pendingOpen (forwarded by another instance)
 constexpr UINT WM_APP_REC_DONE = WM_APP + 5;      // the screen recorder finished (call recorder::Finish)
 constexpr UINT WM_APP_TRAY = WM_APP + 6;          // notification-area icon events
+constexpr UINT WM_APP_TRIM_DONE = WM_APP + 8;     // the thread saving a part of a video has finished
 constexpr UINT WM_APP_TEXT_END = WM_APP + 7;      // finish the text being typed: wParam = keep it, lParam = its edit control
 constexpr UINT kTrayId = 1;
 static const wchar_t* kRunKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -87,6 +91,7 @@ static const wchar_t* kCleanupUndoArg = L"--uninstall-rollback";  // the uninsta
 constexpr UINT_PTR TIMER_GIF = 1;
 constexpr UINT_PTR TIMER_VIDEO_UI = 2;
 constexpr UINT_PTR TIMER_TOAST = 3;
+constexpr UINT_PTR TIMER_TRIM = 21;   // shows how far saving a part of a video is
 constexpr UINT_PTR TIMER_RANGE = 20;  // keeps the playback inside the chosen part of the video
 constexpr UINT_PTR TIMER_TRAY = 5;      // retry adding the tray icon (Explorer may still be starting at sign-in)
 constexpr UINT_PTR TIMER_OPEN = 8;      // retry WM_APP_OPEN_PENDING, likewise
@@ -107,7 +112,7 @@ enum : UINT {
     ID_DEFAULT_APP, ID_UNREGISTER_TYPES,
     ID_EDIT, ID_OPT_EDIT, ID_SAVE_EDITS, ID_REVEAL,
     ID_ROTATE_LEFT, ID_ROTATE_RIGHT,
-    ID_RANGE, ID_RANGE_START, ID_RANGE_END,
+    ID_RANGE, ID_RANGE_START, ID_RANGE_END, ID_SAVE_RANGE,
     ID_REC_SOUND, ID_REC_MIC, ID_REC_LIMIT_OFF, ID_REC_LIMIT_ASK,
     ID_DELAY_BASE = 200,   // + index into kDelays
     ID_FIXED_BASE = 220,   // + index into kFixedSizes
@@ -264,6 +269,9 @@ struct App {
     double rangeAt = 0;              // position before the drag
     bool rangeFree = false;          // the user went past the end: play on instead of jumping back
     double rangeSeek = -1;           // position to show as soon as the engine has finished the last seek
+    // Saving a part of a video
+    std::unique_ptr<trim::Job> trimJob;
+    std::thread trimThread;
     // Text on top of the video, which covers what the main window draws
     HWND noticeWnd = nullptr;
     std::wstring notice;
@@ -910,7 +918,7 @@ static void TrackRange(float& x0, float& x1) {
     RECT rc = ClientRect();
     float H = BarHeight();
     x0 = H + 6 * g.dpi;
-    x1 = rc.right - H * (g.kind == MediaKind::Video ? 2 : 1) - 210 * g.dpi;  // time and the buttons
+    x1 = rc.right - H * (g.kind == MediaKind::Video ? 3 : 1) - 210 * g.dpi;  // time and the buttons
     if (x1 < x0 + 40 * g.dpi) x1 = x0 + 40 * g.dpi;
 }
 
@@ -1375,7 +1383,7 @@ static const wchar_t* kHelpText =
     L"창에 맞춤  0   ·   원본 크기  1   ·   이동  드래그\n"
     L"재생 / 일시정지  Space  (GIF · 동영상)\n"
     L"GIF 프레임 이동  ,  /  .   ·   위치 이동  아래 진행 바 클릭 · 드래그\n"
-    L"동영상 탐색  ← / → (5초)  ·  볼륨  ↑ / ↓ · 휠  ·  음소거  M  ·  구간 반복  L · 시작  [ · 끝  ]\n"
+    L"동영상 탐색  ← / → (5초)  ·  볼륨  ↑ / ↓ · 휠  ·  음소거  M  ·  구간 반복  L · 시작  [ · 끝  ]  ·  구간 저장  Ctrl+S\n"
     L"회전  R · Shift+R  ·  전체 화면  F · 더블클릭  ·  나가기  Esc\n"
     L"화면 캡처  PrtSc 전체 · Alt+PrtSc 활성 창 · Shift+PrtSc 영역\n"
     L"화면 녹화  Ctrl+R 영역 녹화  ·  녹화 중: F9 중지 · Shift+F9 일시정지\n"
@@ -1513,7 +1521,7 @@ static void DrawMediaBar() {
         t += L"프레임 " + std::to_wstring(g.gifIndex + 1) + L" / " + std::to_wstring(g.gifFrames.size());
     else
         t += g.muted ? L"음소거" : (L"볼륨 " + std::to_wstring(static_cast<int>(std::lround(g.volume * 100))) + L"%");
-    DrawLabel(t, g.fontBar.Get(), D2D1::RectF(x1 + 10 * g.dpi, top, rc.right - H * (gif ? 1 : 2), static_cast<float>(rc.bottom)),
+    DrawLabel(t, g.fontBar.Get(), D2D1::RectF(x1 + 10 * g.dpi, top, rc.right - H * (gif ? 1 : 3), static_cast<float>(rc.bottom)),
         D2D1::ColorF(theme::kInk));
     if (!gif) {
         const D2D1_RECT_F r = D2D1::RectF(rc.right - 2 * H + 4 * g.dpi, top + 5 * g.dpi, rc.right - H - 4 * g.dpi, rc.bottom - 4 * g.dpi);
@@ -1522,6 +1530,8 @@ static void DrawMediaBar() {
             g.rt->FillRoundedRectangle(D2D1::RoundedRect(r, 4 * g.dpi, 4 * g.dpi), g.brush.Get());
         }
         DrawLabel(L"\xE8EE", g.fontIcon.Get(), r, D2D1::ColorF(g.rangeOn ? theme::kPearl : VideoLength() > 0 ? theme::kInk : theme::kDisabled));
+        DrawLabel(L"\xE8C6", g.fontIcon.Get(), D2D1::RectF(rc.right - 3 * H, top, rc.right - 2 * H, static_cast<float>(rc.bottom)),
+            D2D1::ColorF(VideoLength() > 0 && !g.trimJob ? theme::kInk : theme::kDisabled));
     }
     if (CanTurn())
         DrawLabel(L"\xE7AD", g.fontIcon.Get(), D2D1::RectF(rc.right - H, top, static_cast<float>(rc.right), static_cast<float>(rc.bottom)),
@@ -2463,8 +2473,107 @@ static bool SaveWithDialog(IWICBitmapSource* src, std::wstring& savedPath) {
     return true;
 }
 
+// Saves the chosen part of the video (or all of it, turned) to a new file of the same format.
+static void SaveRange() {
+    const double len = VideoLength();
+    if (len <= 0 || g.fileIndex < 0) return;
+    if (g.trimJob) return ShowToast(L"앞의 영상을 아직 저장하고 있습니다.");
+    const std::wstring src = g.files[g.fileIndex];
+    const std::wstring ext = fs::path(src).extension().wstring();
+    if (!trim::Supported(src))
+        return ShowToast(ext + L" 영상은 원래 형식 그대로 자를 수 없어 저장하지 않았습니다.\n자를 수 있는 형식: mp4 · m4v · mov · 3gp · 3g2 · mkv · webm");
+    if (!g.rangeOn && !g.turns) {
+        ToggleRange();
+        return ShowToast(L"저장할 구간을 고르세요  " + RangeText() + L"\n아래 막대에서 구간을 맞춘 뒤 가위 버튼이나 Ctrl+S를 다시 누르면 새 파일로 저장합니다.");
+    }
+    auto job = std::make_unique<trim::Job>();
+    job->src = src;
+    job->from = g.rangeOn ? g.rangeA : 0;
+    job->to = g.rangeOn ? g.rangeB : len;
+    if (job->to > len - 0.05) job->to = len + 1;  // all there is: the tracks rarely end at the same moment
+    job->turns = g.turns;
+
+    ComPtr<IFileSaveDialog> dlg;
+    if (FAILED(CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg)))) return;
+    const std::wstring pattern = L"*" + ext, type = ToLower(ext).substr(1) + L" (원본과 같은 형식)";
+    const COMDLG_FILTERSPEC filter{ type.c_str(), pattern.c_str() };
+    dlg->SetFileTypes(1, &filter);
+    dlg->SetDefaultExtension(ext.c_str() + 1);
+    dlg->SetTitle(g.rangeOn ? L"BeetleView - 구간을 새 파일로 저장" : L"BeetleView - 회전한 영상을 새 파일로 저장");
+    const fs::path dir = fs::path(src).parent_path();
+    const std::wstring base = fs::path(src).stem().wstring() + (g.rangeOn ? L"_자르기" : L"_회전");
+    std::wstring name = base;
+    for (int i = 2; GetFileAttributesW((dir / (name + ext)).c_str()) != INVALID_FILE_ATTRIBUTES; ++i) name = base + L" (" + std::to_wstring(i) + L")";
+    dlg->SetFileName((name + ext).c_str());
+    ComPtr<IShellItem> folder, item;
+    if (SUCCEEDED(SHCreateItemFromParsingName(dir.c_str(), nullptr, IID_PPV_ARGS(&folder)))) dlg->SetFolder(folder.Get());
+    {
+        ModalScope modal;
+        if (FAILED(dlg->Show(g.hwnd))) return;
+    }
+    PWSTR p = nullptr;
+    if (FAILED(dlg->GetResult(&item)) || FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &p))) return;
+    job->dst = p;
+    CoTaskMemFree(p);
+    if (ToLower(fs::path(job->dst).extension().wstring()) != ToLower(ext)) {
+        job->dst += ext;  // the dialog has only asked about the name without it
+        if (GetFileAttributesW(job->dst.c_str()) != INVALID_FILE_ATTRIBUTES)
+            return ShowToast(L"같은 이름의 파일이 있어 저장하지 않았습니다: " + job->dst);
+    }
+    g.trimJob = std::move(job);
+    try {
+        g.trimThread = std::thread([j = g.trimJob.get(), hwnd = g.hwnd] {
+            trim::Run(*j);
+            PostMessageW(hwnd, WM_APP_TRIM_DONE, 0, 0);
+        });
+    } catch (const std::system_error&) {
+        g.trimJob.reset();
+        return ShowToast(L"저장하지 못했습니다.");
+    }
+    SetTimer(g.hwnd, TIMER_TRIM, 500, nullptr);
+    Invalidate();
+}
+
+static void OnTrimTimer() {
+    if (g.trimJob && IsWindowVisible(g.hwnd) && !IsIconic(g.hwnd))  // not as a notification of the tray icon each time
+        ShowToast(L"영상을 저장하고 있습니다… " + std::to_wstring(g.trimJob->percent.load()) + L"%");
+}
+
+static void OnTrimDone() {
+    if (!g.trimJob) return;
+    KillTimer(g.hwnd, TIMER_TRIM);
+    if (g.trimThread.joinable()) g.trimThread.join();
+    const std::unique_ptr<trim::Job> job = std::move(g.trimJob);
+    Invalidate();
+    if (!job->ok) {
+        if (!job->error.empty()) ShowToast(L"저장하지 못했습니다. " + job->error);
+        return;
+    }
+    std::wstring text = L"저장했습니다: " + job->dst;
+    const auto tenths = [](double sec) {
+        wchar_t buf[32];
+        swprintf_s(buf, L"%.1f초", sec);
+        return std::wstring(buf);
+    };
+    // Without encoding again, a picture can only be decoded from the key frame before it.
+    if (job->from - job->start >= 0.1)
+        text += L"\n화질을 그대로 두려고 고른 시작보다 " + tenths(job->from - job->start) + L" 앞(키프레임)부터 저장했습니다.";
+    if (job->turnsIgnored) text += L"\n이 형식에는 회전을 저장할 수 없어 원래 방향으로 저장했습니다.";
+    ShowToast(text);
+    SetTimer(g.hwnd, TIMER_TOAST, 8000, nullptr);  // more to read
+}
+
+// Before leaving: gives up what is being saved (the unfinished file is deleted).
+static void CancelTrim() {
+    if (!g.trimJob) return;
+    g.trimJob->cancel = true;
+    if (g.trimThread.joinable()) g.trimThread.join();
+    g.trimJob.reset();
+}
+
 static void SaveAsDialog() {
     if (g.inplace.on) return InPlaceSave();
+    if (g.kind == MediaKind::Video) return SaveRange();
     if (!FinishInput()) return;
     ComPtr<IWICBitmapSource> src;
     if (!CurrentImageSource(src)) {
@@ -4361,6 +4470,8 @@ static void ShowContextMenu(POINT pt, bool tray = false) {
         AppendMenuW(menu, MF_STRING | on | (g.rangeOn ? MF_CHECKED : 0), ID_RANGE, L"구간 반복\tL");
         AppendMenuW(menu, MF_STRING | on, ID_RANGE_START, L"현재 위치를 구간 시작으로\t[");
         AppendMenuW(menu, MF_STRING | on, ID_RANGE_END, L"현재 위치를 구간 끝으로\t]");
+        AppendMenuW(menu, MF_STRING | (g.trimJob ? MF_GRAYED : on), ID_SAVE_RANGE,
+            g.rangeOn || !g.turns ? L"구간을 새 파일로 저장...\tCtrl+S" : L"회전한 영상을 새 파일로 저장...\tCtrl+S");
     }
     AppendMenuW(menu, MF_STRING | imageFlag, ID_COPY, L"클립보드에 복사\tCtrl+C");
     AppendMenuW(menu, MF_STRING | imageFlag, ID_SAVEAS, L"다른 이름으로 저장...\tCtrl+S");
@@ -4511,6 +4622,7 @@ static void OnCommand(UINT id) {
     case ID_RANGE: ToggleRange(); break;
     case ID_RANGE_START: SetRangeHere(true); break;
     case ID_RANGE_END: SetRangeHere(false); break;
+    case ID_SAVE_RANGE: SaveRange(); break;
     case ID_ROTATE_LEFT: Turn(-1); break;
     case ID_ROTATE_RIGHT: Turn(1); break;
     case ID_FULLSCREEN: ToggleFullscreen(); break;
@@ -4629,6 +4741,10 @@ static void TopBarHover(int x, int y) {
 static bool InTurnButton(int x) { return x >= ClientRect().right - BarHeight(); }
 static bool InRangeButton(int x) {
     return g.kind == MediaKind::Video && !InTurnButton(x) && x >= ClientRect().right - 2 * BarHeight();
+}
+
+static bool InTrimButton(int x) {
+    return g.kind == MediaKind::Video && !InTurnButton(x) && !InRangeButton(x) && x >= ClientRect().right - 3 * BarHeight();
 }
 
 static void OnKey(WPARAM vk) {
@@ -4786,6 +4902,8 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 RangeDown(x, part);
             } else if (InRangeButton(x)) {
                 ToggleRange();
+            } else if (InTrimButton(x)) {
+                SaveRange();
             } else if (x < BarHeight()) {
                 TogglePlay();
             } else if (InTurnButton(x)) {
@@ -4955,6 +5073,8 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             if (g.modal > 0 || g.capturing) return 0;
             KillTimer(hwnd, TIMER_CLOSE);
             PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        } else if (wParam == TIMER_TRIM) {
+            OnTrimTimer();
         } else if (wParam == TIMER_RANGE) {
             OnRangeTimer();
         } else if (wParam == TIMER_TOAST) {
@@ -5015,6 +5135,9 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         }
         return TRUE;
     }
+    case WM_APP_TRIM_DONE:
+        OnTrimDone();
+        return 0;
     case WM_APP_REC_DONE:
         if (g.modal > 0 || g.capturing) {  // a menu / dialog / capture overlay is open: handle it afterwards
             SetTimer(hwnd, TIMER_REC_DONE, 200, nullptr);
@@ -5087,6 +5210,13 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             KillTimer(hwnd, TIMER_CLOSE);  // close requests that came in during the prompt are answered too
             return 0;
         }
+        if (g.trimJob) {
+            ModalScope modal;
+            if (MessageBoxW(hwnd, L"영상을 아직 저장하고 있습니다. 저장을 그만두고 끝낼까요?", kAppName, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) {
+                KillTimer(hwnd, TIMER_CLOSE);
+                return 0;
+            }
+        }
         if (recorder::Active()) {  // finish the recording; the file is kept
             recorder::Stop();
             recorder::Result r;
@@ -5097,6 +5227,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
     case WM_QUERYENDSESSION:
         // Ask Windows to wait while WM_ENDSESSION finishes the files.
         if (recorder::Active()) ShutdownBlockReasonCreate(hwnd, L"화면 녹화를 저장하고 있습니다.");
+        else if (g.trimJob) ShutdownBlockReasonCreate(hwnd, L"영상을 저장하고 있습니다.");
         else if (g.unsaved || EditsUnsaved()) ShutdownBlockReasonCreate(hwnd, L"캡처를 저장하고 있습니다.");
         // Only an installer's Restart Manager should start us again (quietly, in the tray). Registering this
         // all the time would also reopen the app at the next sign-in if "restart apps" is on in Windows.
@@ -5112,9 +5243,11 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         // Log-off / shutdown, or an installer's Restart Manager closing us for an upgrade/uninstall
         // (ENDSESSION_CLOSEAPP): finish a recording, keep an unsaved capture and leave without prompts.
         if (wParam) {
+            if (g.trimJob) g.trimJob->cancel = true;  // may take too long to finish
             const bool recording = recorder::Active();
             if (recording) recorder::Stop();  // let the encoder finish while the capture is written
             SaveUnsavedQuietly();
+            CancelTrim();  // leaves no unfinished file behind
             if (recording) {
                 recorder::Result r;
                 recorder::Finish(r);
@@ -5146,6 +5279,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         }
         return 0;
     case WM_DESTROY:
+        CancelTrim();
         TrayRemove();
         UnregisterCaptureHotkeys();
         CloseMedia();
