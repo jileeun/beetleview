@@ -274,6 +274,9 @@ struct App {
     int cropGrab = 0;                // CROP_... parts being dragged
     D2D1_POINT_2F cropAnchor{};
     int hotButton = -1;              // toolbar button under the mouse
+    int hotTop = -1;                 // the same for the bar at the top
+    bool topPressed = false;         // the last click went to the bar at the top or closed the help
+    ULONGLONG helpClickAt = 0;       // when a click closed the help
     EditDrag editDrag = EditDrag::None;
     annotate::Item draft;            // shape being drawn
     int grip = 0;
@@ -402,7 +405,10 @@ static bool HasMediaBar() {
     return (g.kind == MediaKind::Video || g.kind == MediaKind::Gif) && g.errorText.empty();
 }
 
-static float EditBarHeight();  // 0 unless editing
+// While something is open: name and version, "about", help and menu along the top. Full screen shows only the picture.
+static float TopBarHeight() { return g.kind == MediaKind::None || g.fullscreen || g.inplace.on ? 0.0f : std::round(32.0f * g.dpi); }
+
+static float TopInset();  // what the bars at the top take: the above, and the toolbar while editing
 static void EndTextEdit(bool keep);
 static void ShowToast(const std::wstring& text);
 static bool FinishInput();
@@ -418,10 +424,10 @@ static RECT ClientRect() {
     return rc;
 }
 
-// Vertical centre of the image area (between the editing toolbar and the media bar, if any).
+// Vertical centre of the image area (between the bars at the top and the media bar, if any).
 static float ViewCenterY() {
     RECT rc = ClientRect();
-    return (EditBarHeight() + rc.bottom - (HasMediaBar() ? BarHeight() : 0.0f)) / 2.0f;
+    return (TopInset() + rc.bottom - (HasMediaBar() ? BarHeight() : 0.0f)) / 2.0f;
 }
 
 static void Invalidate() { InvalidateRect(g.hwnd, nullptr, FALSE); }
@@ -460,7 +466,7 @@ static void UpdateTitle() {
 static void FitView() {
     if (!g.imgW || !g.imgH) return;
     RECT rc = ClientRect();
-    const float top = EditBarHeight();
+    const float top = TopInset();
     float vw = static_cast<float>(rc.right), vh = std::max(1.0f, rc.bottom - top - (HasMediaBar() ? BarHeight() : 0.0f));
     float s = std::min(vw / g.imgW, vh / g.imgH);
     if (s > 1.0f) s = 1.0f;  // don't upscale small images when fitting
@@ -758,19 +764,20 @@ static void ApplyVolume() {
 }
 
 static void LayoutVideo() {
-    if (g.kind != MediaKind::Video || !g.videoReady || !g.vidW || !g.vidH) {
+    if (g.kind != MediaKind::Video || !g.videoReady || !g.vidW || !g.vidH || g.showHelp || !g.errorText.empty()) {  // the help would be behind it
         ShowWindow(g.videoWnd, SW_HIDE);
         return;
     }
     RECT rc = ClientRect();
     float vw = static_cast<float>(rc.right);
-    float vh = std::max(1.0f, rc.bottom - BarHeight());
+    const float top = TopInset();
+    float vh = std::max(1.0f, rc.bottom - top - BarHeight());
     const bool side = (g.turns & 1) != 0;
     const float s = side ? std::min(vw / g.vidH, vh / g.vidW) : std::min(vw / g.vidW, vh / g.vidH);
     const int pw = std::max(1, static_cast<int>(std::lround(g.vidW * s)));  // the picture before turning
     const int ph = std::max(1, static_cast<int>(std::lround(g.vidH * s)));
     const int w = side ? ph : pw, h = side ? pw : ph;
-    int x = static_cast<int>((vw - w) / 2), y = static_cast<int>((vh - h) / 2);
+    int x = static_cast<int>((vw - w) / 2), y = static_cast<int>(top + (vh - h) / 2);
     SetWindowPos(g.videoWnd, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
 
     ComPtr<IMFMediaEngineEx> ex;
@@ -1057,18 +1064,18 @@ static void ToggleFullscreen() {
         MONITORINFO mi{ sizeof(mi) };
         if (GetWindowPlacement(g.hwnd, &g.prevPlacement) &&
             GetMonitorInfoW(MonitorFromWindow(g.hwnd, MONITOR_DEFAULTTOPRIMARY), &mi)) {
+            g.fullscreen = true;  // first: WM_SIZE lays out the view accordingly
             SetWindowLongW(g.hwnd, GWL_STYLE, style & ~WS_OVERLAPPEDWINDOW);
             SetWindowPos(g.hwnd, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top,
                 mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top,
                 SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
-            g.fullscreen = true;
         }
     } else {
+        g.fullscreen = false;
         SetWindowLongW(g.hwnd, GWL_STYLE, style | WS_OVERLAPPEDWINDOW);
         SetWindowPlacement(g.hwnd, &g.prevPlacement);
         SetWindowPos(g.hwnd, nullptr, 0, 0, 0, 0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
-        g.fullscreen = false;
     }
 }
 
@@ -1217,7 +1224,7 @@ static void DrawImage() {
     g.rt->SetTransform(D2D1::Matrix3x2F::Identity());
     if (g.kind == MediaKind::Gif && g.gifPaused) {
         RECT rc = ClientRect();
-        D2D1_RECT_F r = D2D1::RectF(rc.right - 120 * g.dpi, 10 * g.dpi, rc.right - 10 * g.dpi, 40 * g.dpi);
+        D2D1_RECT_F r = D2D1::RectF(rc.right - 120 * g.dpi, TopInset() + 10 * g.dpi, rc.right - 10 * g.dpi, TopInset() + 40 * g.dpi);
         FillNotice(r, 6 * g.dpi);
         DrawLabel(L"일시정지", g.fontCenter.Get(), r, D2D1::ColorF(theme::kInk));
     }
@@ -1364,13 +1371,64 @@ static void DrawWelcome() {
     DrawLabel(kHelpText, g.fontCenter.Get(), D2D1::RectF(0, top + 90 * g.dpi, w, top + 400 * g.dpi), D2D1::ColorF(theme::kInk));
 }
 
+// --- The bar at the top ---
+enum : int { TB_ABOUT, TB_HELP, TB_MENU, kTopButtonCount };
+
+static RECT TopButtonRect(int i) {
+    const int w = static_cast<int>(88 * g.dpi), right = ClientRect().right - (kTopButtonCount - 1 - i) * w;
+    return { right - w, 0, right, static_cast<LONG>(TopBarHeight()) };
+}
+
+static bool InTopBar(int y) { return y >= 0 && y < TopBarHeight(); }
+
+static int TopButtonAt(int x, int y) {
+    if (InTopBar(y))
+        for (int i = 0; i < kTopButtonCount; ++i) {
+            const RECT r = TopButtonRect(i);
+            if (PtInRect(&r, { x, y })) return i;
+        }
+    return -1;
+}
+
+static void DrawTopBar() {
+    const float h = TopBarHeight(), w = static_cast<float>(ClientRect().right), u = g.dpi;
+    if (h <= 0) return;
+    const float line = std::max(1.0f, std::round(u));
+    FillBox(D2D1::RectF(0, 0, w, h), D2D1::ColorF(theme::kPanel));
+    FillBox(D2D1::RectF(0, h - line, w, h), D2D1::ColorF(theme::kGold));
+    const float left = static_cast<float>(TopButtonRect(0).left);
+    DrawLabel(left > 210 * u ? L"비틀뷰 (BeetleView)  v" BEETLEVIEW_VERSION_WSTRING : L"v" BEETLEVIEW_VERSION_WSTRING, g.fontUi.Get(),
+        D2D1::RectF(12 * u, (h - line - 19 * u) / 2, left, h), D2D1::ColorF(theme::kFern));
+    static const wchar_t* glyphs[] = { L"\xE946", L"\xE897", L"\xE700" };
+    static const wchar_t* names[] = { L"정보", L"도움말", L"메뉴" };
+    for (int i = 0; i < kTopButtonCount; ++i) {
+        const RECT b = TopButtonRect(i);
+        const D2D1_RECT_F r = D2D1::RectF(b.left + 2 * u, 3 * u, b.right - 2 * u, h - 4 * u);
+        const bool active = i == TB_HELP && g.showHelp;
+        if (active || i == g.hotTop) {
+            g.brush->SetColor(D2D1::ColorF(active ? theme::kFern : theme::kButton));
+            g.rt->FillRoundedRectangle(D2D1::RoundedRect(r, 4 * u, 4 * u), g.brush.Get());
+        }
+        const D2D1::ColorF ink(active ? theme::kPearl : theme::kInk);
+        DrawLabel(glyphs[i], g.fontIcon.Get(), D2D1::RectF(r.left + 4 * u, r.top, r.left + 30 * u, r.bottom), ink);
+        DrawLabel(names[i], g.fontUiCenter.Get(), D2D1::RectF(r.left + 28 * u, r.top, r.right - 2 * u, r.bottom), ink);
+    }
+}
+
+static void ShowHelp(bool on) {
+    g.showHelp = on && g.kind != MediaKind::None;  // the start screen shows it anyway
+    LayoutVideo();
+    Invalidate();
+}
+
 static void DrawHelpOverlay() {
     RECT rc = ClientRect();
     float w = static_cast<float>(rc.right), h = static_cast<float>(rc.bottom);
-    float pw = std::min(w - 20 * g.dpi, 640 * g.dpi), ph = std::min(h - 20 * g.dpi, 356 * g.dpi);
+    float pw = std::min(w - 20 * g.dpi, 640 * g.dpi), ph = std::min(h - 20 * g.dpi, 400 * g.dpi);
     D2D1_RECT_F r = D2D1::RectF((w - pw) / 2, (h - ph) / 2, (w + pw) / 2, (h + ph) / 2);
     FillNotice(r, 10 * g.dpi);
-    DrawLabel(kHelpText, g.fontCenter.Get(), r, D2D1::ColorF(theme::kInk));
+    DrawLabel(std::wstring(L"비틀뷰 (BeetleView)  v" BEETLEVIEW_VERSION_WSTRING L"\n\n") + kHelpText, g.fontCenter.Get(), r,
+        D2D1::ColorF(theme::kInk));
 }
 
 // ---------------------------------------------------------------------------
@@ -2292,7 +2350,7 @@ static RECT LayoutEditBar(std::vector<EditButton>* out) {
     const int pad = static_cast<int>(6 * g.dpi), cell = static_cast<int>(34 * g.dpi), gap = static_cast<int>(12 * g.dpi);
     const RECT m = g.inplace.mon;
     const int width = g.inplace.on ? m.right - m.left : ClientRect().right;
-    int x = pad, y = pad, right = 0;
+    int x = pad, y = pad + static_cast<int>(TopBarHeight()), right = 0;
     for (const auto& grp : groups) {
         if (grp[0] == EB_TURN_LEFT && g.inplace.on) continue;
         if (x > pad) x += gap;
@@ -2322,7 +2380,7 @@ static RECT LayoutEditBar(std::vector<EditButton>* out) {
     return bar;
 }
 
-static float EditBarHeight() { return g.edit && !g.inplace.on ? static_cast<float>(LayoutEditBar(nullptr).bottom) : 0.0f; }
+static float TopInset() { return g.edit && !g.inplace.on ? static_cast<float>(LayoutEditBar(nullptr).bottom) : TopBarHeight(); }
 
 static bool InEditBar(int x, int y) {
     const RECT bar = LayoutEditBar(nullptr);
@@ -2583,7 +2641,7 @@ static bool ApplyCrop() {
 static void KeepInView() {
     if (g.inplace.on || g.fit) return;
     const RECT rc = ClientRect();
-    const float top = EditBarHeight(), vw = static_cast<float>(rc.right);
+    const float top = TopInset(), vw = static_cast<float>(rc.right);
     const float vh = std::max(1.0f, rc.bottom - top - (HasMediaBar() ? BarHeight() : 0.0f));
     const float w = vw - g.imgW * g.scale, h = vh - g.imgH * g.scale;  // room left; < 0: bigger than the view
     g.offX = std::clamp(g.offX, std::min(w, 0.0f), std::max(w, 0.0f));
@@ -2663,7 +2721,7 @@ static D2D1_RECT_F CropOnScreen() {
 static void CropButtons(RECT out[2]) {
     const D2D1_RECT_F c = CropOnScreen();
     RECT view = g.inplace.on ? g.inplace.mon : ClientRect();
-    if (!g.inplace.on) view.top = static_cast<LONG>(EditBarHeight());
+    if (!g.inplace.on) view.top = static_cast<LONG>(TopInset());
     const int w = static_cast<int>(112 * g.dpi), h = static_cast<int>(32 * g.dpi), gap = static_cast<int>(6 * g.dpi);
     const int total = w * 2 + gap, dist = static_cast<int>(10 * g.dpi);
     const int x = std::clamp<int>(static_cast<int>(c.right) - total, view.left, std::max<int>(view.left, view.right - total));
@@ -2764,7 +2822,7 @@ static void DrawCrop() {
         g.rt->DrawEllipse(e, g.brush.Get(), 1.5f * g.dpi);
     }
     const std::wstring size = std::to_wstring(g.crop.right - g.crop.left) + L" × " + std::to_wstring(g.crop.bottom - g.crop.top);
-    const float lw = 110 * g.dpi, lh = 24 * g.dpi, top = g.inplace.on ? static_cast<float>(g.inplace.mon.top) : EditBarHeight();
+    const float lw = 110 * g.dpi, lh = 24 * g.dpi, top = g.inplace.on ? static_cast<float>(g.inplace.mon.top) : TopInset();
     const float ly = c.top - lh - 8 * g.dpi >= top ? c.top - lh - 8 * g.dpi : c.top + 8 * g.dpi;
     const D2D1_RECT_F label = D2D1::RectF(c.left, ly, c.left + lw, ly + lh);
     FillNotice(label, 4 * g.dpi);
@@ -3663,7 +3721,7 @@ static void DragOut() {
 // True if the whole image is in view: there is nothing to move, so dragging it takes a copy out.
 static bool ImageFullyVisible() {
     const RECT rc = ClientRect();
-    return g.offX >= -0.5f && g.offY >= EditBarHeight() - 0.5f && g.offX + g.imgW * g.scale <= rc.right + 0.5f &&
+    return g.offX >= -0.5f && g.offY >= TopInset() - 0.5f && g.offX + g.imgW * g.scale <= rc.right + 0.5f &&
            g.offY + g.imgH * g.scale <= rc.bottom - (HasMediaBar() ? BarHeight() : 0.0f) + 0.5f;
 }
 
@@ -4076,7 +4134,7 @@ static void OnCommand(UINT id) {
     case ID_ROTATE_LEFT: Turn(-1); break;
     case ID_ROTATE_RIGHT: Turn(1); break;
     case ID_FULLSCREEN: ToggleFullscreen(); break;
-    case ID_HELP: g.showHelp = !g.showHelp; Invalidate(); break;
+    case ID_HELP: ShowHelp(!g.showHelp); break;
     case ID_HOME: GoHome(); break;
     case ID_ABOUT: ShowAbout(); break;
     case ID_TRAY_SHOW: ShowMainWindow(); break;
@@ -4125,10 +4183,12 @@ static void OnPaint() {
         } else if (g.kind == MediaKind::Video) {
             if (g.videoReady && g.engine && !g.engine->HasVideo()) {
                 D2D1_RECT_F area = full;
+                area.top += TopInset();
                 area.bottom -= BarHeight();
                 DrawLabel(L"영상 트랙이 없습니다 (오디오만 재생 중)", g.fontCenter.Get(), area, D2D1::ColorF(0xAAAAAA));
             } else if (!g.videoReady) {
                 D2D1_RECT_F area = full;
+                area.top += TopInset();
                 area.bottom -= BarHeight();
                 DrawLabel(L"불러오는 중...", g.fontCenter.Get(), area, D2D1::ColorF(0x888888));
             }
@@ -4136,6 +4196,7 @@ static void OnPaint() {
         } else {
             DrawWelcome();
         }
+        DrawTopBar();
         if (g.showHelp && g.kind != MediaKind::None) DrawHelpOverlay();
         DrawToast();
 
@@ -4149,6 +4210,39 @@ static void OnPaint() {
 // ---------------------------------------------------------------------------
 static bool InMediaBar(int y) {
     return HasMediaBar() && g.errorText.empty() && y >= ClientRect().bottom - BarHeight();
+}
+
+// A click in the bar at the top, or anywhere while the help is open. Returns false if it was neither.
+static bool TopBarDown(int x, int y, bool dbl) {
+    if (dbl && g.topPressed) return true;  // the first click did it
+    g.topPressed = g.showHelp || InTopBar(y);
+    if (!g.topPressed) return false;
+    const int b = TopButtonAt(x, y);
+    EndTextEdit(true);
+    SetFocus(g.hwnd);
+    if (g.showHelp) {
+        g.helpClickAt = GetTickCount64();
+        ShowHelp(false);
+    } else if (b == TB_HELP) {
+        ShowHelp(true);
+    } else if (b == TB_ABOUT) {
+        PostMessageW(g.hwnd, WM_COMMAND, ID_ABOUT, 0);
+    } else if (b == TB_MENU) {
+        const RECT r = TopButtonRect(b);
+        POINT pt{ r.left, r.bottom };
+        ClientToScreen(g.hwnd, &pt);
+        ShowContextMenu(pt);
+    }
+    return true;
+}
+
+static void TopBarHover(int x, int y) {
+    const int hot = g.seeking || g.dragging || g.editDrag != EditDrag::None ? -1 : TopButtonAt(x, y);
+    if (hot == g.hotTop) return;
+    g.hotTop = hot;
+    Invalidate();
+    TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, g.hwnd, 0 };
+    TrackMouseEvent(&tme);
 }
 
 static bool InTurnButton(int x) { return x >= ClientRect().right - BarHeight(); }
@@ -4187,10 +4281,10 @@ static void OnKey(WPARAM vk) {
     case 'M': g.muted = !g.muted; ApplyVolume(); Invalidate(); break;
     case 'F': case VK_F11: case VK_RETURN: ToggleFullscreen(); break;
     case VK_ESCAPE:
-        if (g.showHelp) { g.showHelp = false; Invalidate(); }
+        if (g.showHelp) ShowHelp(false);
         else if (g.fullscreen) ToggleFullscreen();
         break;
-    case VK_F1: case 'H': g.showHelp = !g.showHelp; Invalidate(); break;
+    case VK_F1: case 'H': ShowHelp(!g.showHelp); break;
     case '0': case VK_NUMPAD0: FitView(); UpdateTitle(); Invalidate(); break;
     case '1': case VK_NUMPAD1: if (g.imgW) { ActualSize(); UpdateTitle(); Invalidate(); } break;
     case VK_OEM_PLUS: case VK_ADD: ZoomAt(1.25f, rc.right / 2.0f, ViewCenterY()); break;
@@ -4209,9 +4303,17 @@ static void OnKey(WPARAM vk) {
 }
 
 static LRESULT CALLBACK VideoWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    static bool pressed = false;
     switch (msg) {
-    case WM_LBUTTONUP: PostMessageW(GetParent(hwnd), WM_APP_VIDEO_CLICK, 0, 0); return 0;
-    case WM_LBUTTONDBLCLK: PostMessageW(GetParent(hwnd), WM_APP_VIDEO_DBLCLK, 0, 0); return 0;
+    case WM_LBUTTONDOWN: pressed = true; return 0;
+    case WM_LBUTTONUP:  // not if the press was on the help that covered the video
+        if (pressed) PostMessageW(GetParent(hwnd), WM_APP_VIDEO_CLICK, 0, 0);
+        pressed = false;
+        return 0;
+    case WM_LBUTTONDBLCLK:
+        pressed = true;
+        PostMessageW(GetParent(hwnd), WM_APP_VIDEO_DBLCLK, 0, 0);
+        return 0;
     default: return DefWindowProcW(hwnd, msg, wParam, lParam);
     }
 }
@@ -4283,7 +4385,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
     }
     case WM_LBUTTONDOWN: {
         int x = GET_X_LPARAM(lParam), y = GET_Y_LPARAM(lParam);
-        if (EditDown(x, y, false)) return 0;
+        if (TopBarDown(x, y, false) || EditDown(x, y, false)) return 0;
         SetFocus(hwnd);
         if (InMediaBar(y)) {
             if (x < BarHeight()) {
@@ -4308,8 +4410,8 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         return 0;
     }
     case WM_MOUSELEAVE:
-        if (g.hotButton >= 0) {
-            g.hotButton = -1;
+        if (g.hotButton >= 0 || g.hotTop >= 0) {
+            g.hotButton = g.hotTop = -1;
             Invalidate();
         }
         return 0;
@@ -4337,6 +4439,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         if (g.textEdit && reinterpret_cast<HWND>(lParam) == g.textEdit) EndTextEdit(wParam != 0);
         return 0;
     case WM_MOUSEMOVE:
+        TopBarHover(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
         if (EditMove(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam))) return 0;
         if (g.seeking) {
             SeekToX(GET_X_LPARAM(lParam));
@@ -4371,6 +4474,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         }
         return 0;
     case WM_LBUTTONDBLCLK:
+        if (TopBarDown(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), true)) return 0;
         if (g.edit) {
             EditDown(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), true);
             return 0;
@@ -4379,6 +4483,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         else if (InTurnButton(GET_X_LPARAM(lParam))) Turn(1);
         return 0;
     case WM_APP_VIDEO_CLICK:
+        if (GetTickCount64() - g.helpClickAt < GetDoubleClickTime()) return 0;  // second half of a double click on the help
         TogglePlay();
         return 0;
     case WM_APP_VIDEO_DBLCLK:
