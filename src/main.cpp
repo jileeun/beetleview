@@ -68,6 +68,7 @@ constexpr UINT WM_APP_REC_DONE = WM_APP + 5;      // the screen recorder finishe
 constexpr UINT WM_APP_TRAY = WM_APP + 6;          // notification-area icon events
 constexpr UINT kTrayId = 1;
 static const wchar_t* kRunKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+static const wchar_t* kStartupApprovedKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
 static const wchar_t* kTrayArg = L"--tray";       // start hidden in the tray (used by "start with Windows")
 static const wchar_t* kRestartArg = L"--restart";  // started again by an installer's Restart Manager (in the tray)
 static const wchar_t* kCleanupArg = L"--uninstall-cleanup";  // run by the uninstaller: remove per-user leftovers
@@ -75,6 +76,9 @@ static const wchar_t* kCleanupUndoArg = L"--uninstall-rollback";  // the uninsta
 constexpr UINT_PTR TIMER_GIF = 1;
 constexpr UINT_PTR TIMER_VIDEO_UI = 2;
 constexpr UINT_PTR TIMER_TOAST = 3;
+constexpr UINT_PTR TIMER_TRAY = 5;      // retry adding the tray icon (Explorer may still be starting at sign-in)
+constexpr UINT_PTR TIMER_CLOSE = 6;     // retry WM_CLOSE once a menu / dialog / capture has closed
+constexpr int kTrayRetries = 60;        // x 2 s
 constexpr UINT_PTR TIMER_REC_DONE = 4;  // retry WM_APP_REC_DONE once a menu / dialog / capture has closed
 
 // Context menu commands
@@ -232,7 +236,12 @@ struct App {
     std::wstring recNotes;           // captures taken during a recording, reported when it ends
     capture::LastCapture lastCap;
     bool trayAdded = false;
-    bool quitting = false;           // "exit" chosen: WM_CLOSE really closes
+    int trayRetries = 0;
+    std::wstring pendingBalloon;     // shown once the tray icon exists
+    ULONGLONG pendingSince = 0;
+    bool fromTray = false;           // running a command of the tray menu
+    HWND trayTarget = nullptr;       // window the user was working in when the tray menu was opened (may be null)
+    HWND lastActive = nullptr;       // last normal window that was in the foreground
     std::wstring toast;
 };
 
@@ -1202,24 +1211,64 @@ static void SaveSettings() {
 // ---------------------------------------------------------------------------
 // Notification-area (tray) icon and "start with Windows"
 // ---------------------------------------------------------------------------
+// App icon at exactly `px` pixels (the .ico has frames for the usual DPI scales). Free with DestroyIcon.
+static HICON LoadAppIcon(int px) {
+    return static_cast<HICON>(LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1), IMAGE_ICON, px, px, LR_DEFAULTCOLOR));
+}
+
+// Small icon for the DPI of the monitor the taskbar is on.
+static HICON LoadTrayIcon() {
+    HWND bar = FindWindowW(L"Shell_TrayWnd", nullptr);
+    const UINT dpi = bar ? GetDpiForWindow(bar) : 0;
+    return LoadAppIcon(GetSystemMetricsForDpi(SM_CXSMICON, dpi ? dpi : GetDpiForSystem()));
+}
+
+static void TrayBalloon(const std::wstring& text);
+
 static void TrayAdd() {
     NOTIFYICONDATAW nid{ sizeof(nid) };
     nid.hWnd = g.hwnd;
     nid.uID = kTrayId;
     nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;
     nid.uCallbackMessage = WM_APP_TRAY;
-    nid.hIcon = static_cast<HICON>(LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1), IMAGE_ICON,
-        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR));
+    nid.hIcon = LoadTrayIcon();
     wcscpy_s(nid.szTip, L"BeetleView - 캡처 단축키 대기 중");
-    g.trayAdded = Shell_NotifyIconW(NIM_ADD, &nid) != FALSE;
+    // NIM_ADD can time out although the icon was added; NIM_MODIFY tells.
+    const ULONGLONG t0 = GetTickCount64();
+    SetLastError(ERROR_SUCCESS);
+    g.trayAdded = Shell_NotifyIconW(NIM_ADD, &nid) ||
+                  (GetLastError() == ERROR_TIMEOUT && Shell_NotifyIconW(NIM_MODIFY, &nid));
     if (g.trayAdded) {
+        KillTimer(g.hwnd, TIMER_TRAY);
+        g.trayRetries = 0;
         nid.uVersion = NOTIFYICON_VERSION_4;
         Shell_NotifyIconW(NIM_SETVERSION, &nid);
+        if (!g.pendingBalloon.empty()) {
+            if (GetTickCount64() - g.pendingSince < 10 * 60 * 1000) TrayBalloon(g.pendingBalloon);  // else: stale
+            g.pendingBalloon.clear();
+        }
+    } else {
+        // The calls above block this thread while Explorer hangs: back off then.
+        SetTimer(g.hwnd, TIMER_TRAY, GetTickCount64() - t0 > 500 ? 15000 : 2000, nullptr);
     }
     if (nid.hIcon) DestroyIcon(nid.hIcon);
 }
 
+// The display scale may have changed: reload the icon at the right size.
+static void TrayRefreshIcon() {
+    if (!g.trayAdded) return;
+    NOTIFYICONDATAW nid{ sizeof(nid) };
+    nid.hWnd = g.hwnd;
+    nid.uID = kTrayId;
+    nid.uFlags = NIF_ICON;
+    nid.hIcon = LoadTrayIcon();
+    if (!nid.hIcon) return;
+    Shell_NotifyIconW(NIM_MODIFY, &nid);
+    DestroyIcon(nid.hIcon);
+}
+
 static void TrayRemove() {
+    KillTimer(g.hwnd, TIMER_TRAY);
     if (!g.trayAdded) return;
     NOTIFYICONDATAW nid{ sizeof(nid) };
     nid.hWnd = g.hwnd;
@@ -1229,7 +1278,12 @@ static void TrayRemove() {
 }
 
 static void TrayBalloon(const std::wstring& text) {
-    if (!g.trayAdded) return;
+    if (!g.trayAdded) {
+        if (!g.pendingBalloon.empty()) g.pendingBalloon += L"\n";
+        g.pendingBalloon += text;
+        g.pendingSince = GetTickCount64();
+        return;
+    }
     NOTIFYICONDATAW nid{ sizeof(nid) };
     nid.hWnd = g.hwnd;
     nid.uID = kTrayId;
@@ -1249,18 +1303,34 @@ static std::wstring ExePath() {
     }
 }
 
-static bool AutostartEnabled() {
+static bool HasRunEntry() {
     return RegGetValueW(HKEY_CURRENT_USER, kRunKey, kAppName, RRF_RT_REG_SZ, nullptr, nullptr, nullptr) == ERROR_SUCCESS;
 }
 
-static void SetAutostart(bool on) {
-    if (on) {
-        std::wstring cmd = L"\"" + ExePath() + L"\" " + kTrayArg;
-        RegSetKeyValueW(HKEY_CURRENT_USER, kRunKey, kAppName, REG_SZ, cmd.c_str(),
-            static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t)));
-    } else {
-        RegDeleteKeyValueW(HKEY_CURRENT_USER, kRunKey, kAppName);
-    }
+static bool WriteRunEntry() {
+    const std::wstring cmd = L"\"" + ExePath() + L"\" " + kTrayArg;
+    return RegSetKeyValueW(HKEY_CURRENT_USER, kRunKey, kAppName, REG_SZ, cmd.c_str(),
+               static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS;
+}
+
+static bool DeleteRegValue(const wchar_t* key, const wchar_t* name) {
+    const LSTATUS r = RegDeleteKeyValueW(HKEY_CURRENT_USER, key, name);
+    return r == ERROR_SUCCESS || r == ERROR_FILE_NOT_FOUND;
+}
+
+// Registered, and not switched off in Task Manager / Settings (which set an odd first byte).
+static bool AutostartEnabled() {
+    if (!HasRunEntry()) return false;
+    BYTE state[64]{};
+    DWORD size = sizeof(state);
+    return RegGetValueW(HKEY_CURRENT_USER, kStartupApprovedKey, kAppName, RRF_RT_REG_BINARY, nullptr, state, &size) != ERROR_SUCCESS ||
+           size == 0 || (state[0] & 1) == 0;
+}
+
+// The user's choice in our menu; turning it on also lifts a block set in Task Manager.
+static bool SetAutostart(bool on) {
+    if (!on) return DeleteRegValue(kRunKey, kAppName);
+    return DeleteRegValue(kStartupApprovedKey, kAppName) && WriteRunEntry();
 }
 
 static bool IsTrayStart(const wchar_t* arg) {
@@ -1278,12 +1348,12 @@ static void UninstallCleanup() {
     const std::wstring own = L"\"" + ExePath() + L"\"";
     if (_wcsnicmp(cmd, own.c_str(), own.size()) != 0) return;
     RegWriteDword(kAutostartNote, 1);
-    SetAutostart(false);
+    DeleteRegValue(kRunKey, kAppName);
 }
 
 static void UninstallRollback() {
     if (!RegReadDword(kAutostartNote, 0)) return;
-    SetAutostart(true);
+    WriteRunEntry();
     RegDeleteKeyValueW(HKEY_CURRENT_USER, kRegKey, kAutostartNote);
 }
 
@@ -1332,16 +1402,23 @@ static bool RelaunchAsShellUser() {
 // ---------------------------------------------------------------------------
 // Toast notification (bottom of the window)
 // ---------------------------------------------------------------------------
+// Message for the user: a toast in the window, or a tray balloon while the window is hidden / minimised.
 static void ShowToast(const std::wstring& text) {
+    if (!IsWindowVisible(g.hwnd) || IsIconic(g.hwnd)) {
+        TrayBalloon(text);
+        return;
+    }
     g.toast = text;
     SetTimer(g.hwnd, TIMER_TOAST, 4000, nullptr);
     Invalidate();
 }
 
-// Message for the user: a toast in the window, or a tray balloon while the window is hidden.
-static void Notify(const std::wstring& text) {
-    if (IsWindowVisible(g.hwnd) && !IsIconic(g.hwnd)) ShowToast(text);
-    else TrayBalloon(text);
+// Shows messages that found neither a window nor a tray icon, as soon as the window can show them.
+static void FlushPendingNotice() {
+    if (g.trayAdded || g.pendingBalloon.empty() || !IsWindowVisible(g.hwnd) || IsIconic(g.hwnd)) return;
+    std::wstring text;
+    text.swap(g.pendingBalloon);
+    ShowToast(text);
 }
 
 static void DrawToast() {
@@ -1662,7 +1739,7 @@ static void RegisterCaptureHotkeys() {
         }
     }
     if (!failed.empty())
-        Notify(L"다른 프로그램이 사용 중이라 캡처 단축키를 등록하지 못했습니다: " + failed + L"\n(우클릭 메뉴의 '화면 캡처'는 사용할 수 있습니다)");
+        ShowToast(L"다른 프로그램이 사용 중이라 캡처 단축키를 등록하지 못했습니다: " + failed + L"\n(우클릭 메뉴의 '화면 캡처'는 사용할 수 있습니다)");
 }
 
 static void UnregisterCaptureHotkeys() {
@@ -1703,6 +1780,39 @@ static HWND WindowBelowViewer() {
     for (HWND h = GetWindow(g.hwnd, GW_HWNDNEXT); h; h = GetWindow(h, GW_HWNDNEXT))
         if (IsCandidateWindow(h)) return h;
     return nullptr;
+}
+
+// A window the user can work in: not the taskbar, its flyouts, the desktop or our own overlays.
+static bool IsWorkWindow(HWND h) {
+    if (!h || !IsCandidateWindow(h) || (GetWindowLongW(h, GWL_EXSTYLE) & WS_EX_NOACTIVATE)) return false;
+    if (h == g.hwnd) return true;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(h, &pid);
+    if (pid == GetCurrentProcessId()) return false;
+    wchar_t cls[64] = L"";
+    GetClassNameW(h, cls, ARRAYSIZE(cls));
+    for (auto c : { L"Shell_TrayWnd", L"Shell_SecondaryTrayWnd", L"NotifyIconOverflowWindow", L"TopLevelWindowForOverflowXamlIsland",
+             L"XamlExplorerHostIslandWindow", L"Progman", L"WorkerW" })
+        if (wcscmp(cls, c) == 0) return false;
+    return true;
+}
+
+static void CALLBACK OnForegroundChanged(HWINEVENTHOOK, DWORD, HWND h, LONG, LONG, DWORD, DWORD) {
+    if (h) h = GetAncestor(h, GA_ROOT);
+    if (IsWorkWindow(h)) g.lastActive = h;
+}
+
+// Window the user was last working in. Without a usable record: the top normal window, and always-on-top
+// ones only if there is no other.
+static HWND LastWorkWindow() {
+    if (IsWorkWindow(g.lastActive)) return g.lastActive;
+    HWND topmost = nullptr;
+    for (HWND h = GetTopWindow(nullptr); h; h = GetWindow(h, GW_HWNDNEXT)) {
+        if (!IsWorkWindow(h)) continue;
+        if (!(GetWindowLongW(h, GWL_EXSTYLE) & WS_EX_TOPMOST)) return h;
+        if (!topmost) topmost = h;
+    }
+    return topmost;
 }
 
 // Shows a capture that only exists in memory.
@@ -1822,7 +1932,8 @@ static void DoCapture(capture::Mode mode, bool repeat) {
     opt.fixedH = g.set.fixedH;
     // Decide the "active window" before hiding: hiding hands activation to an arbitrary window.
     if (mode == capture::Mode::ActiveWindow) {  // also for "repeat", which is only offered in the menu
-        HWND fg = GetForegroundWindow();
+        // From the tray menu the foreground is the taskbar or our hidden window, so the menu noted the target.
+        HWND fg = g.fromTray ? g.trayTarget : GetForegroundWindow();
         if (fg && GetAncestor(fg, GA_ROOT) == g.hwnd) opt.activeWindow = hide ? WindowBelowViewer() : g.hwnd;
         else opt.activeWindow = fg;
         if (!opt.activeWindow) {
@@ -1833,6 +1944,8 @@ static void DoCapture(capture::Mode mode, bool repeat) {
     }
 
     if (hide) ShowWindow(g.hwnd, SW_HIDE);
+    // The tray menu raised our window; the capture copies the screen, so put the target back on top.
+    if (g.fromTray && opt.activeWindow && opt.activeWindow != g.hwnd) SetForegroundWindow(opt.activeWindow);
     // Short pause so menus / our window are gone from the screen, plus the optional delay.
     if (!PumpFor(150 + static_cast<DWORD>(g.set.delaySec) * 1000)) {
         g.capturing = false;  // window closed / app quitting while waiting
@@ -2010,14 +2123,24 @@ static void ShowContextMenu(POINT pt, bool tray = false) {
         AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(prog), L"프로그램 설정");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(menu, MF_STRING, ID_EXIT, L"종료");
+        HWND target = LastWorkWindow();  // before we take the foreground
         // Required so the menu closes when the user clicks elsewhere (see TrackPopupMenu docs).
         SetForegroundWindow(g.hwnd);
+        UINT cmd = 0;
         {
             ModalScope modal;
-            TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, 0, g.hwnd, nullptr);
+            cmd = static_cast<UINT>(TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_RETURNCMD, pt.x, pt.y, 0,
+                g.hwnd, nullptr));
         }
         PostMessageW(g.hwnd, WM_NULL, 0, 0);
         DestroyMenu(menu);
+        if (cmd) {
+            g.fromTray = true;
+            g.trayTarget = target;
+            SendMessageW(g.hwnd, WM_COMMAND, cmd, 0);
+            g.trayTarget = nullptr;
+            g.fromTray = false;
+        }
         return;
     }
 
@@ -2147,14 +2270,16 @@ static void OnCommand(UINT id) {
     case ID_ABOUT: ShowAbout(); break;
     case ID_TRAY_SHOW: ShowMainWindow(); break;
     case ID_EXIT:
-        g.quitting = true;
         PostMessageW(g.hwnd, WM_CLOSE, 0, 0);
         break;
     case ID_OPT_TRAY_CLOSE: g.set.trayOnClose = !g.set.trayOnClose; SaveSettings(); break;
     case ID_OPT_AUTOSTART: {
         bool on = !AutostartEnabled();
-        SetAutostart(on);
-        Notify(on ? L"Windows에 로그인하면 BeetleView가 트레이에서 시작됩니다." : L"자동 실행을 껐습니다.");
+        if (!SetAutostart(on)) {
+            ShowToast(L"자동 실행 설정을 바꾸지 못했습니다. 회사 정책이나 보안 프로그램이 막고 있을 수 있습니다.");
+            break;
+        }
+        ShowToast(on ? L"Windows에 로그인하면 BeetleView가 트레이에서 시작됩니다." : L"자동 실행을 껐습니다.");
         break;
     }
     default: break;
@@ -2261,6 +2386,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
     static const UINT taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
     if (msg == taskbarCreated && taskbarCreated) {  // Explorer restarted: the tray icon is gone
         g.trayAdded = false;
+        g.trayRetries = 0;
         TrayAdd();
         return 0;
     }
@@ -2275,8 +2401,12 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         if (g.fit) FitView();
         LayoutVideo();
         UpdateTitle();
+        FlushPendingNotice();
         Invalidate();
         return 0;
+    case WM_ACTIVATE:
+        if (LOWORD(wParam) != WA_INACTIVE) FlushPendingNotice();
+        break;
     case WM_GETMINMAXINFO: {
         auto* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
         mmi->ptMinTrackSize = { static_cast<LONG>(360 * g.dpi), static_cast<LONG>(260 * g.dpi) };
@@ -2391,6 +2521,21 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         } else if (wParam == TIMER_REC_DONE) {
             KillTimer(hwnd, TIMER_REC_DONE);
             PostMessageW(hwnd, WM_APP_REC_DONE, 0, 0);
+        } else if (wParam == TIMER_TRAY) {
+            if (g.trayAdded) {
+                KillTimer(hwnd, TIMER_TRAY);
+            } else if (g.capturing) {
+                return 0;  // adding may block: not under the capture overlay
+            } else if (++g.trayRetries <= kTrayRetries) {
+                TrayAdd();
+            } else if (!recorder::Active()) {  // no tray: don't stay unreachable
+                KillTimer(hwnd, TIMER_TRAY);
+                if (!IsWindowVisible(hwnd)) ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+            }
+        } else if (wParam == TIMER_CLOSE) {
+            if (g.modal > 0 || g.capturing) return 0;
+            KillTimer(hwnd, TIMER_CLOSE);
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
         } else if (wParam == TIMER_TOAST) {
             KillTimer(hwnd, TIMER_TOAST);
             g.toast.clear();
@@ -2480,13 +2625,26 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             break;
         }
         return 0;
-    case WM_CLOSE:
-        if (!g.quitting && g.set.trayOnClose && g.trayAdded) {  // keep running for the capture hotkeys
+    case WM_SYSCOMMAND:
+        // The user's close button / Alt+F4 hides to the tray to keep the capture hotkeys. A plain WM_CLOSE
+        // (our "exit" command, taskkill, an installer) really closes.
+        if ((wParam & 0xFFF0) == SC_CLOSE && g.set.trayOnClose && g.trayAdded) {
             HideToTray();
             return 0;
         }
-        g.quitting = false;  // a cancelled save prompt below keeps the app running
-        if (!ResolveUnsaved()) return 0;  // a delayed capture notices the closed window and aborts
+        break;
+    case WM_DISPLAYCHANGE:
+        TrayRefreshIcon();
+        break;
+    case WM_CLOSE:
+        if (g.modal > 0 || g.capturing) {  // e.g. taskkill during a save prompt: finish that first, nothing is lost
+            SetTimer(hwnd, TIMER_CLOSE, 300, nullptr);
+            return 0;
+        }
+        if (!ResolveUnsaved()) {
+            KillTimer(hwnd, TIMER_CLOSE);  // close requests that came in during the prompt are answered too
+            return 0;
+        }
         if (recorder::Active()) {  // finish the recording; the file is kept
             recorder::Stop();
             recorder::Result r;
@@ -2536,7 +2694,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             ShowMainWindow();
             break;
         case WM_CONTEXTMENU:
-            if (g.modal == 0) ShowContextMenu({ GET_X_LPARAM(wParam), GET_Y_LPARAM(wParam) }, true);
+            if (g.modal == 0 && !g.capturing) ShowContextMenu({ GET_X_LPARAM(wParam), GET_Y_LPARAM(wParam) }, true);
             break;
         default:
             break;
@@ -2662,12 +2820,14 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     const bool startInTray = argv && argc > 1 && IsTrayStart(argv[1]);
 
     TrayAdd();
-    if (!startInTray || !g.trayAdded) {
+    if (!startInTray) {  // if the tray isn't ready yet, stay hidden: TrayAdd keeps retrying
         ShowWindow(g.hwnd, nShow);
         UpdateWindow(g.hwnd);
     }
+    HWINEVENTHOOK fgHook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, OnForegroundChanged,
+        0, 0, WINEVENT_OUTOFCONTEXT);
     RegisterCaptureHotkeys();
-    if (AutostartEnabled()) SetAutostart(true);  // keep the Run entry pointing at this exe (moved / reinstalled)
+    if (HasRunEntry()) WriteRunEntry();  // keep the Run entry pointing at this exe (moved / reinstalled)
 
     if (argv) {
         if (argc > 1 && argv[1][0] != L'\0' && !startInTray) OpenPath(argv[1]);
@@ -2680,6 +2840,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
         DispatchMessageW(&m);
     }
 
+    if (fgHook) UnhookWinEvent(fgHook);
     g = App{};  // release COM objects before shutdown
     MFShutdown();
     CoUninitialize();
