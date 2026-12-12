@@ -1569,6 +1569,16 @@ static std::wstring RegisteredCommand() {
     return RegGetValueW(HKEY_CURRENT_USER, key.c_str(), nullptr, RRF_RT_REG_SZ, nullptr, cmd, &size) == ERROR_SUCCESS ? cmd : L"";
 }
 
+// The file types point to an exe that is gone (moved / reinstalled). Another copy that still exists keeps them.
+static bool RegisteredExeMissing() {
+    const std::wstring cmd = RegisteredCommand();
+    const size_t end = cmd.find(L'"', 1);
+    if (cmd.empty() || cmd[0] != L'"' || end == std::wstring::npos) return false;
+    if (GetFileAttributesW(cmd.substr(1, end - 1).c_str()) != INVALID_FILE_ATTRIBUTES) return false;
+    const DWORD err = GetLastError();
+    return err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND;
+}
+
 static bool RegisterFileTypes() {
     bool ok = true;
     const auto set = [&ok](const std::wstring& key, const wchar_t* name, const std::wstring& value) {
@@ -4295,8 +4305,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     RegisterCaptureHotkeys();
     CleanDragFolder(false);
     if (HasRunEntry()) WriteRunEntry();  // keep the Run entry pointing at this exe (moved / reinstalled)
-    const std::wstring openCmd = RegisteredCommand();  // the file types too
-    if (!openCmd.empty() && _wcsicmp(openCmd.c_str(), OpenCommand().c_str()) != 0) RegisterFileTypes();
+    if (RegisteredExeMissing()) RegisterFileTypes();
 
     if (argv) {
         if (argc > 1 && argv[1][0] != L'\0' && !startInTray) OpenPath(argv[1]);
