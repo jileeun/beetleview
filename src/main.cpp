@@ -21,6 +21,7 @@
 #include <wincodec.h>
 #include <mfapi.h>
 #include <mfmediaengine.h>
+#include <dcomp.h>
 #include <dxgiformat.h>
 #include <dwmapi.h>
 #include <shlobj.h>
@@ -54,6 +55,7 @@
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "dwmapi.lib")
+#pragma comment(lib, "dcomp.lib")
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "imm32.lib")
 
@@ -101,6 +103,7 @@ enum : UINT {
     ID_TRAY_SHOW, ID_EXIT, ID_OPT_TRAY_CLOSE, ID_OPT_AUTOSTART,
     ID_DEFAULT_APP, ID_UNREGISTER_TYPES,
     ID_EDIT, ID_OPT_EDIT, ID_SAVE_EDITS, ID_REVEAL,
+    ID_ROTATE_LEFT, ID_ROTATE_RIGHT,
     ID_DELAY_BASE = 200,   // + index into kDelays
     ID_FIXED_BASE = 220,   // + index into kFixedSizes
     ID_FPS_BASE = 240,     // + index into kFps
@@ -201,7 +204,10 @@ struct App {
     // Shared image view
     ComPtr<ID2D1Bitmap> emblem;      // app icon on the start screen
     ComPtr<ID2D1Bitmap> bitmap;
-    UINT imgW = 0, imgH = 0;
+    UINT imgW = 0, imgH = 0;         // as shown (a turned GIF: after turning)
+    int turns = 0;                   // quarter turns clockwise: GIF and video only, an image is turned itself
+    int imageTurns = 0;              // made by the last change of `doc`, if that was turning the image
+    unsigned turnRev = 0;            // ... which is this revision
     bool fit = true;
     float scale = 1.0f, offX = 0, offY = 0;
     bool dragging = false;
@@ -232,6 +238,9 @@ struct App {
 
     // Video
     ComPtr<IMFMediaEngine> engine;
+    ComPtr<IDCompositionDevice> dcomp;         // the engine draws into a visual, which can be turned ...
+    ComPtr<IDCompositionTarget> videoTarget;
+    ComPtr<IDCompositionVisual> videoRoot;     // ... null: directly into videoWnd, without turning
     LONG_PTR engineGen = 0;
     bool videoReady = false;
     double resumeAt = -1;            // where to continue once the video is loaded (< 0: from the start)
@@ -285,6 +294,7 @@ struct App {
         bool wasVisible = false;
         std::vector<std::wstring> files;  // what the viewer was showing
         int fileIndex = -1;
+        int turns = 0;
         bool fullscreen = false, paused = false;
         double videoPos = 0;
         int gifFrame = 0;
@@ -469,6 +479,26 @@ static void ActualSize() {
     g.fit = false;
 }
 
+// Maps a w x h picture at (0, 0) to the place it takes after turning it, again with its corner at (0, 0).
+static D2D1_MATRIX_3X2_F TurnMatrix(int turns, float w, float h) {
+    switch (turns & 3) {
+    case 1: return { 0, 1, -1, 0, h, 0 };
+    case 2: return { -1, 0, 0, -1, w, h };
+    case 3: return { 0, -1, 1, 0, 0, w };
+    default: return { 1, 0, 0, 1, 0, 0 };
+    }
+}
+
+static WICBitmapTransformOptions TurnOption(int turns) {
+    static const WICBitmapTransformOptions opt[] = { WICBitmapTransformRotate0, WICBitmapTransformRotate90, WICBitmapTransformRotate180,
+        WICBitmapTransformRotate270 };
+    return opt[turns & 3];
+}
+
+// Size of the GIF itself (= of `canvas`), however it is turned.
+static UINT GifW() { return g.turns & 1 ? g.imgH : g.imgW; }
+static UINT GifH() { return g.turns & 1 ? g.imgW : g.imgH; }
+
 static void ZoomAt(float factor, float cx, float cy) {
     if (!g.imgW) return;
     float ns = std::clamp(g.scale * factor, 0.01f, 64.0f);
@@ -563,7 +593,7 @@ static HRESULT GifRenderFrame(int i) {
     std::vector<uint32_t> px(static_cast<size_t>(fw) * fh);
     HR(conv->CopyPixels(nullptr, fw * 4, static_cast<UINT>(px.size() * 4), reinterpret_cast<BYTE*>(px.data())));
 
-    const UINT W = g.imgW, H = g.imgH;
+    const UINT W = GifW(), H = GifH();
     for (UINT y = 0; y < fh; ++y) {
         UINT cy = f.top + y;
         if (cy >= H) break;
@@ -590,9 +620,10 @@ static void GifDisposeCurrent() {
     if (g.gifIndex < 0) return;
     const GifFrameInfo& f = g.gifFrames[g.gifIndex];
     if (f.disposal == 2) {
-        for (UINT y = f.top; y < std::min(f.top + f.height, g.imgH); ++y)
-            for (UINT x = f.left; x < std::min(f.left + f.width, g.imgW); ++x)
-                g.canvas[static_cast<size_t>(y) * g.imgW + x] = 0;
+        const UINT W = GifW(), H = GifH();
+        for (UINT y = f.top; y < std::min(f.top + f.height, H); ++y)
+            for (UINT x = f.left; x < std::min(f.left + f.width, W); ++x)
+                g.canvas[static_cast<size_t>(y) * W + x] = 0;
     } else if (f.disposal == 3 && g.prevCanvas.size() == g.canvas.size()) {
         g.canvas.swap(g.prevCanvas);
     }
@@ -734,18 +765,38 @@ static void LayoutVideo() {
     RECT rc = ClientRect();
     float vw = static_cast<float>(rc.right);
     float vh = std::max(1.0f, rc.bottom - BarHeight());
-    float s = std::min(vw / g.vidW, vh / g.vidH);
-    int w = std::max(1, static_cast<int>(std::lround(g.vidW * s)));
-    int h = std::max(1, static_cast<int>(std::lround(g.vidH * s)));
+    const bool side = (g.turns & 1) != 0;
+    const float s = side ? std::min(vw / g.vidH, vh / g.vidW) : std::min(vw / g.vidW, vh / g.vidH);
+    const int pw = std::max(1, static_cast<int>(std::lround(g.vidW * s)));  // the picture before turning
+    const int ph = std::max(1, static_cast<int>(std::lround(g.vidH * s)));
+    const int w = side ? ph : pw, h = side ? pw : ph;
     int x = static_cast<int>((vw - w) / 2), y = static_cast<int>((vh - h) / 2);
     SetWindowPos(g.videoWnd, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
 
     ComPtr<IMFMediaEngineEx> ex;
     if (g.engine && SUCCEEDED(g.engine.As(&ex))) {
-        RECT dst{ 0, 0, w, h };
+        RECT dst{ 0, 0, pw, ph };
         MFARGB border{ 0, 0, 0, 255 };
         ex->UpdateVideoStream(nullptr, &dst, &border);
     }
+    if (g.videoRoot) {
+        g.videoRoot->SetTransform(TurnMatrix(g.turns, static_cast<float>(pw), static_cast<float>(ph)));
+        g.dcomp->Commit();
+    }
+}
+
+// A visual inside videoWnd for the engine to draw into. Null if that isn't possible.
+static ComPtr<IDCompositionVisual> CreateVideoVisual() {
+    g.videoRoot.Reset();
+    if (!g.dcomp && FAILED(DCompositionCreateDevice(nullptr, IID_PPV_ARGS(&g.dcomp)))) return nullptr;
+    if (!g.videoTarget && FAILED(g.dcomp->CreateTargetForHwnd(g.videoWnd, TRUE, &g.videoTarget))) return nullptr;
+    ComPtr<IDCompositionVisual> root, video;
+    if (FAILED(g.dcomp->CreateVisual(&root)) || FAILED(g.dcomp->CreateVisual(&video)) || FAILED(root->AddVisual(video.Get(), TRUE, nullptr)) ||
+        FAILED(g.videoTarget->SetRoot(root.Get())))
+        return nullptr;
+    g.dcomp->Commit();
+    g.videoRoot = root;
+    return video;
 }
 
 static HRESULT LoadVideo(const std::wstring& path) {
@@ -759,7 +810,10 @@ static HRESULT LoadVideo(const std::wstring& path) {
     ComPtr<IMFAttributes> attr;
     HR(MFCreateAttributes(&attr, 3));
     HR(attr->SetUnknown(MF_MEDIA_ENGINE_CALLBACK, notify.Get()));
-    HR(attr->SetUINT64(MF_MEDIA_ENGINE_PLAYBACK_HWND, reinterpret_cast<UINT64>(g.videoWnd)));
+    if (const ComPtr<IDCompositionVisual> visual = CreateVideoVisual())
+        HR(attr->SetUnknown(MF_MEDIA_ENGINE_PLAYBACK_VISUAL, visual.Get()));
+    else
+        HR(attr->SetUINT64(MF_MEDIA_ENGINE_PLAYBACK_HWND, reinterpret_cast<UINT64>(g.videoWnd)));
     HR(attr->SetUINT32(MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM));
     HR(factory->CreateInstance(0, attr.Get(), &g.engine));
 
@@ -809,7 +863,7 @@ static void TrackRange(float& x0, float& x1) {
     RECT rc = ClientRect();
     float H = BarHeight();
     x0 = H + 6 * g.dpi;
-    x1 = rc.right - 210 * g.dpi;
+    x1 = rc.right - H - 210 * g.dpi;  // time and the turn button
     if (x1 < x0 + 40 * g.dpi) x1 = x0 + 40 * g.dpi;
 }
 
@@ -856,6 +910,8 @@ static void CloseMedia() {
     g.videoReady = false;
     g.resumeAt = -1;
     g.vidW = g.vidH = 0;
+    g.turns = g.imageTurns = 0;
+    g.turnRev = 0;
     g.seeking = false;
 
     g.bitmap.Reset();
@@ -1080,10 +1136,10 @@ static void EnsureBitmap() {
         if (!g.bitmap) {
             D2D1_BITMAP_PROPERTIES bp = D2D1::BitmapProperties(
                 D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.0f, 96.0f);
-            g.rt->CreateBitmap(D2D1::SizeU(g.imgW, g.imgH), g.canvas.data(), g.imgW * 4, bp, &g.bitmap);
+            g.rt->CreateBitmap(D2D1::SizeU(GifW(), GifH()), g.canvas.data(), GifW() * 4, bp, &g.bitmap);
             g.bitmapDirty = false;
         } else if (g.bitmapDirty) {
-            g.bitmap->CopyFromMemory(nullptr, g.canvas.data(), g.imgW * 4);
+            g.bitmap->CopyFromMemory(nullptr, g.canvas.data(), GifW() * 4);
             g.bitmapDirty = false;
         }
     }
@@ -1108,7 +1164,7 @@ static const wchar_t* kHelpText =
     L"재생 / 일시정지  Space  (GIF · 동영상)\n"
     L"GIF 프레임 이동  ,  /  .   ·   위치 이동  아래 진행 바 클릭 · 드래그\n"
     L"동영상 탐색  ← / → (5초)  ·  볼륨  ↑ / ↓ · 휠  ·  음소거  M\n"
-    L"전체 화면  F · 더블클릭  ·  나가기  Esc\n"
+    L"회전  R · Shift+R  ·  전체 화면  F · 더블클릭  ·  나가기  Esc\n"
     L"화면 캡처  PrtSc 전체 · Alt+PrtSc 활성 창 · Shift+PrtSc 영역\n"
     L"화면 녹화  Ctrl+R 영역 녹화  ·  녹화 중: F9 중지 · Shift+F9 일시정지\n"
     L"창을 닫아도 트레이에 남아 캡처 단축키 동작  ·  종료  트레이 아이콘 우클릭 → 종료\n"
@@ -1145,6 +1201,11 @@ static void DrawImage() {
     D2D1_RECT_F dst = D2D1::RectF(g.offX, g.offY, g.offX + g.imgW * g.scale, g.offY + g.imgH * g.scale);
     DrawCheckerboard(dst);
     bool pixelated = g.scale >= 2.0f;
+    if (g.turns) {  // GIF: draw it upright at (0, 0) and let the transform put it in place
+        const float w = GifW() * g.scale, h = GifH() * g.scale;
+        g.rt->SetTransform(TurnMatrix(g.turns, w, h) * D2D1::Matrix3x2F::Translation(dst.left, dst.top));
+        dst = D2D1::RectF(0, 0, w, h);
+    }
     if (g.dc) {
         g.dc->DrawBitmap(g.bitmap.Get(), &dst, 1.0f,
             pixelated ? D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR : D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
@@ -1153,12 +1214,19 @@ static void DrawImage() {
         g.rt->DrawBitmap(g.bitmap.Get(), dst, 1.0f,
             pixelated ? D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR : D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
     }
+    g.rt->SetTransform(D2D1::Matrix3x2F::Identity());
     if (g.kind == MediaKind::Gif && g.gifPaused) {
         RECT rc = ClientRect();
         D2D1_RECT_F r = D2D1::RectF(rc.right - 120 * g.dpi, 10 * g.dpi, rc.right - 10 * g.dpi, 40 * g.dpi);
         FillNotice(r, 6 * g.dpi);
         DrawLabel(L"일시정지", g.fontCenter.Get(), r, D2D1::ColorF(theme::kInk));
     }
+}
+
+static bool CanTurn() {
+    if (!g.errorText.empty() || g.inplace.on) return false;
+    if (g.kind == MediaKind::Video) return g.videoRoot && g.videoReady && g.vidW && g.vidH;
+    return g.kind == MediaKind::Gif ? !g.canvas.empty() : g.kind == MediaKind::Image && g.image;
 }
 
 static void DrawMediaBar() {
@@ -1220,8 +1288,11 @@ static void DrawMediaBar() {
         t += L"프레임 " + std::to_wstring(g.gifIndex + 1) + L" / " + std::to_wstring(g.gifFrames.size());
     else
         t += g.muted ? L"음소거" : (L"볼륨 " + std::to_wstring(static_cast<int>(std::lround(g.volume * 100))) + L"%");
-    DrawLabel(t, g.fontBar.Get(), D2D1::RectF(x1 + 10 * g.dpi, top, rc.right - 12 * g.dpi, static_cast<float>(rc.bottom)),
+    DrawLabel(t, g.fontBar.Get(), D2D1::RectF(x1 + 10 * g.dpi, top, rc.right - H, static_cast<float>(rc.bottom)),
         D2D1::ColorF(theme::kInk));
+    if (CanTurn())
+        DrawLabel(L"\xE7AD", g.fontIcon.Get(), D2D1::RectF(rc.right - H, top, static_cast<float>(rc.right), static_cast<float>(rc.bottom)),
+            D2D1::ColorF(theme::kInk));
 }
 
 // Fern frond along a curved stem, like the ones on the app icon.
@@ -1927,9 +1998,10 @@ static bool CurrentImageSource(ComPtr<IWICBitmapSource>& out) {
     }
     if (g.kind == MediaKind::Gif && !g.canvas.empty()) {
         ComPtr<IWICBitmap> bmp;
-        if (FAILED(g.wic->CreateBitmapFromMemory(g.imgW, g.imgH, GUID_WICPixelFormat32bppPBGRA, g.imgW * 4,
+        if (FAILED(g.wic->CreateBitmapFromMemory(GifW(), GifH(), GUID_WICPixelFormat32bppPBGRA, GifW() * 4,
                 static_cast<UINT>(g.canvas.size() * 4), reinterpret_cast<BYTE*>(g.canvas.data()), &bmp)))
             return false;
+        if (g.turns && FAILED(ApplyTransform(bmp, TurnOption(g.turns)))) return false;
         out = bmp;
         return true;
     }
@@ -2198,7 +2270,7 @@ constexpr int kEditColorCount = static_cast<int>(ARRAYSIZE(kEditColors));
 constexpr int kEditSizeCount = 3;
 
 // Toolbar buttons: tools are 0..10, then these.
-enum : int { EB_COLOR = 20, EB_SIZE = 40, EB_UNDO = 50, EB_REDO, EB_DELETE, EB_DRAG, EB_COPY, EB_SAVE, EB_CLOSE };
+enum : int { EB_COLOR = 20, EB_SIZE = 40, EB_TURN_LEFT = 45, EB_TURN_RIGHT, EB_UNDO = 50, EB_REDO, EB_DELETE, EB_DRAG, EB_COPY, EB_SAVE, EB_CLOSE };
 
 struct EditButton {
     int id;
@@ -2212,6 +2284,7 @@ static RECT LayoutEditBar(std::vector<EditButton>* out) {
         { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, -1 },
         { EB_COLOR, EB_COLOR + 1, EB_COLOR + 2, EB_COLOR + 3, EB_COLOR + 4, EB_COLOR + 5, -1 },
         { EB_SIZE, EB_SIZE + 1, EB_SIZE + 2, -1 },
+        { EB_TURN_LEFT, EB_TURN_RIGHT, -1 },  // not on the screen: the capture must stay where it was
         { EB_UNDO, EB_REDO, EB_DELETE, -1 },
         { EB_DRAG, EB_COPY, EB_SAVE, EB_CLOSE, -1 },
     };
@@ -2220,6 +2293,7 @@ static RECT LayoutEditBar(std::vector<EditButton>* out) {
     const int width = g.inplace.on ? m.right - m.left : ClientRect().right;
     int x = pad, y = pad, right = 0;
     for (const auto& grp : groups) {
+        if (grp[0] == EB_TURN_LEFT && g.inplace.on) continue;
         if (x > pad) x += gap;
         for (const int* id = grp; *id >= 0; ++id) {
             if (x + cell > width - pad && x > pad) {
@@ -2502,6 +2576,52 @@ static bool ApplyCrop() {
     return true;
 }
 
+// Turns what is on screen by 90 degrees, `dir` = 1 clockwise or -1.
+static void Turn(int dir) {
+    if (!CanTurn() || g.editDrag != EditDrag::None) return;
+    if (g.kind != MediaKind::Image) {
+        g.turns = (g.turns + dir) & 3;
+        if (g.kind == MediaKind::Video) {
+            LayoutVideo();
+        } else {
+            const float cx = g.offX + g.imgW * g.scale / 2, cy = g.offY + g.imgH * g.scale / 2;
+            std::swap(g.imgW, g.imgH);
+            g.offX = cx - g.imgW * g.scale / 2;
+            g.offY = cy - g.imgH * g.scale / 2;
+            if (g.fit) FitView();
+        }
+        UpdateTitle();
+        Invalidate();
+        return;
+    }
+    EndTextEdit(true);
+    LeaveCropTool();
+    // Turns in a row are one undo step, and four of them are none at all.
+    const bool more = g.turnRev && g.turnRev == g.doc.Rev();
+    const int total = ((more ? g.imageTurns : 0) + dir) & 3;
+    if (more && total == 0) {
+        g.doc.CancelChange();
+        g.turnRev = 0;
+    } else {
+        ComPtr<IWICBitmap> bmp;  // the annotations become part of the image: text can't be turned as an item
+        if (FAILED(ImageToSave(bmp)) || FAILED(ApplyTransform(bmp, TurnOption(dir)))) {
+            ShowToast(L"이미지를 회전하지 못했습니다.");
+            return;
+        }
+        const bool viewOnly = !g.doc.Dirty();
+        if (!g.original) g.original = g.image;
+        const int dx = (static_cast<int>(g.imgW) - static_cast<int>(g.imgH)) / 2;  // around the centre
+        (more ? g.doc.Continue() : g.doc.Change()).clear();
+        g.doc.SetImage(bmp.Get(), { g.origin.x + dx, g.origin.y - dx });
+        if (viewOnly) g.doc.SetViewOnly();
+        g.imageTurns = total;
+        g.turnRev = g.doc.Rev();
+    }
+    g.selItem = -1;
+    SyncDocImage();
+    EditChanged();
+}
+
 // Before saving, copying or dragging out: what is being typed or marked counts as done. Returns false if the
 // crop failed: the parts to be cut off must not get out then.
 static bool FinishInput() {
@@ -2722,6 +2842,8 @@ static void EditPress(int id) {
     EndTextEdit(true);
     SetFocus(g.hwnd);
     switch (id) {
+    case EB_TURN_LEFT: Turn(-1); break;
+    case EB_TURN_RIGHT: Turn(1); break;
     case EB_UNDO: EditUndo(false); break;
     case EB_REDO: EditUndo(true); break;
     case EB_DELETE: DeleteSelected(); break;
@@ -3025,6 +3147,8 @@ static std::wstring EditButtonName(int id) {
     if (id >= EB_COLOR && id < EB_COLOR + kEditColorCount) return colors[id - EB_COLOR];
     if (id >= EB_SIZE && id < EB_SIZE + kEditSizeCount) return sizes[id - EB_SIZE];
     switch (id) {
+    case EB_TURN_LEFT: return L"왼쪽으로 회전 (Shift+R)";
+    case EB_TURN_RIGHT: return L"오른쪽으로 회전 (R)";
     case EB_UNDO: return L"뒤로 · 실행 취소 (Ctrl+Z)";
     case EB_REDO: return L"앞으로 · 다시 실행 (Ctrl+Y)";
     case EB_DELETE: return L"선택한 항목 삭제 (Delete)";
@@ -3112,9 +3236,12 @@ static void DrawEditBar() {
             }
             else annotate::Draw(EditGfx(), g.rt.Get(), g.brush.Get(), it);
         } else {
-            const wchar_t* glyph = b.id == EB_UNDO ? L"\xE7A7" : b.id == EB_REDO ? L"\xE7A6" : b.id == EB_DELETE ? L"\xE74D" : b.id == EB_DRAG ? L"\xE72D"
+            const wchar_t* glyph = b.id == EB_TURN_LEFT || b.id == EB_TURN_RIGHT ? L"\xE7AD" : b.id == EB_UNDO ? L"\xE7A7" : b.id == EB_REDO ? L"\xE7A6" : b.id == EB_DELETE ? L"\xE74D" : b.id == EB_DRAG ? L"\xE72D"
                                  : b.id == EB_COPY ? L"\xE8C8" : b.id == EB_SAVE ? L"\xE74E" : L"\xE711";
+            if (b.id == EB_TURN_LEFT)  // mirrored
+                g.rt->SetTransform(D2D1::Matrix3x2F::Scale(-1, 1, D2D1::Point2F((r.left + r.right) / 2, 0)));
             DrawLabel(glyph, g.fontIcon.Get(), r, D2D1::ColorF(ink));
+            g.rt->SetTransform(D2D1::Matrix3x2F::Identity());
         }
     }
     const std::wstring name = EditButtonName(g.hotButton);
@@ -3274,6 +3401,7 @@ static bool InPlaceBegin(capture::Image& img, capture::Choice& choice, bool wasV
     ip.paused = g.kind == MediaKind::Gif ? g.gifPaused : g.engine && (g.engine->IsPaused() || g.engine->IsEnded());
     ip.videoPos = g.engine ? g.engine->GetCurrentTime() : 0;
     ip.gifFrame = g.gifIndex;
+    ip.turns = g.kind != MediaKind::Image ? g.turns : g.doc.ViewOnly() && g.turnRev == g.doc.Rev() ? g.imageTurns : 0;
     ip.wasVisible = wasVisible;
     ip.backdrop = std::move(choice.backdrop);
 
@@ -3356,6 +3484,8 @@ static void InPlaceEnd(const std::wstring& saved) {
             if (ip.paused) TogglePlay();
             else GifScheduleNext();
         }
+        if (g.kind == MediaKind::Video) g.turns = ip.turns;
+        else for (int i = 0; i < ip.turns; ++i) Turn(1);
     }
     UpdateTitle();
     Invalidate();
@@ -3788,6 +3918,8 @@ static void ShowContextMenu(POINT pt, bool tray = false) {
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING | (g.edit ? MF_CHECKED : 0) | (g.kind == MediaKind::Image ? imageFlag : MF_GRAYED), ID_EDIT,
         L"이미지 편집 (도형 · 글씨 · 모자이크 · 자르기)\tE");
+    AppendMenuW(menu, MF_STRING | (CanTurn() ? 0 : MF_GRAYED), ID_ROTATE_RIGHT, L"오른쪽으로 회전\tR");
+    AppendMenuW(menu, MF_STRING | (CanTurn() ? 0 : MF_GRAYED), ID_ROTATE_LEFT, L"왼쪽으로 회전\tShift+R");
     AppendMenuW(menu, MF_STRING | imageFlag, ID_COPY, L"클립보드에 복사\tCtrl+C");
     AppendMenuW(menu, MF_STRING | imageFlag, ID_SAVEAS, L"다른 이름으로 저장...\tCtrl+S");
     AppendMenuW(menu, MF_STRING | (g.fileIndex >= 0 ? 0 : MF_GRAYED), ID_REVEAL, L"파일이 있는 폴더 열기");
@@ -3910,6 +4042,8 @@ static void OnCommand(UINT id) {
     case ID_REVEAL: if (g.fileIndex >= 0) RevealFile(g.files[g.fileIndex]); break;
     case ID_EDIT: SetEditMode(!g.edit); break;
     case ID_OPT_EDIT: g.set.editAfterCapture = !g.set.editAfterCapture; SaveSettings(); break;
+    case ID_ROTATE_LEFT: Turn(-1); break;
+    case ID_ROTATE_RIGHT: Turn(1); break;
     case ID_FULLSCREEN: ToggleFullscreen(); break;
     case ID_HELP: g.showHelp = !g.showHelp; Invalidate(); break;
     case ID_HOME: GoHome(); break;
@@ -3986,6 +4120,8 @@ static bool InMediaBar(int y) {
     return HasMediaBar() && g.errorText.empty() && y >= ClientRect().bottom - BarHeight();
 }
 
+static bool InTurnButton(int x) { return x >= ClientRect().right - BarHeight(); }
+
 static void OnKey(WPARAM vk) {
     if (EditKey(vk)) return;
     bool ctrl = GetKeyState(VK_CONTROL) < 0;
@@ -4004,7 +4140,10 @@ static void OnKey(WPARAM vk) {
         break;
     case 'E': SetEditMode(!g.edit); break;
     case 'N': if (ctrl) GoHome(); break;
-    case 'R': if (ctrl) ToggleRecording(); break;
+    case 'R':
+        if (ctrl) ToggleRecording();
+        else Turn(GetKeyState(VK_SHIFT) < 0 ? -1 : 1);
+        break;
     case VK_LEFT: if (video) SeekBy(-5); else Navigate(-1); break;
     case VK_RIGHT: if (video) SeekBy(5); else Navigate(1); break;
     case VK_PRIOR: case VK_BACK: Navigate(-1); break;
@@ -4118,6 +4257,8 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         if (InMediaBar(y)) {
             if (x < BarHeight()) {
                 TogglePlay();
+            } else if (InTurnButton(x)) {
+                Turn(1);
             } else {
                 g.seeking = true;
                 if (g.kind == MediaKind::Gif) KillTimer(hwnd, TIMER_GIF);  // hold the frame while dragging
@@ -4204,6 +4345,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             return 0;
         }
         if (!InMediaBar(GET_Y_LPARAM(lParam))) ToggleFullscreen();
+        else if (InTurnButton(GET_X_LPARAM(lParam))) Turn(1);
         return 0;
     case WM_APP_VIDEO_CLICK:
         TogglePlay();

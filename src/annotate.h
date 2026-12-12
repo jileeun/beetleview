@@ -32,8 +32,11 @@ class Doc {
 public:
     const std::vector<Item>& Items() const { return cur_.items; }
     bool Empty() const { return cur_.items.empty(); }
-    bool Dirty() const { return cur_.rev != savedRev_; }
-    void MarkSaved() { savedRev_ = cur_.rev; }
+    // A change made only to look at the image differently (turning it) is worth saving, but not worth asking about.
+    void SetViewOnly() { cur_.viewOnly = true; }
+    bool ViewOnly() const { return cur_.viewOnly; }
+    bool Dirty() const { return cur_.rev != savedRev_ && !cur_.viewOnly; }
+    void MarkSaved();
     unsigned Rev() const { return cur_.rev; }  // identifies the content; 0 = untouched
     void Clear();
 
@@ -57,6 +60,7 @@ private:
         std::vector<Item> items;
         Microsoft::WRL::ComPtr<IWICBitmap> image;
         POINT origin{};
+        bool viewOnly = false;
         unsigned rev = 0;  // identifies the content, so undoing back to the saved state is not "dirty"
     };
     State cur_;

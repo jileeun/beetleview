@@ -142,7 +142,15 @@ std::vector<Item>& Doc::Change() {
     if (undo_.size() > kMaxUndo) undo_.erase(undo_.begin());
     redo_.clear();
     cur_.rev = nextRev_++;
+    cur_.viewOnly = false;
     return cur_.items;
+}
+
+void Doc::MarkSaved() {
+    savedRev_ = cur_.rev;
+    cur_.viewOnly = false;  // the earlier states differ from the file now
+    for (auto* list : { &undo_, &redo_ })
+        for (auto& s : *list) s.viewOnly = false;
 }
 
 std::vector<Item>& Doc::Continue() {
