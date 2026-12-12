@@ -68,6 +68,7 @@ namespace fs = std::filesystem;
 static const wchar_t* kAppName = L"BeetleView";
 static const wchar_t* kMainClass = L"BeetleViewMain";
 static const wchar_t* kVideoClass = L"BeetleViewVideo";
+static const wchar_t* kNoticeClass = L"BeetleViewNotice";
 
 constexpr UINT WM_APP_MEDIA = WM_APP + 1;        // wParam = MF event, lParam = generation
 constexpr UINT WM_APP_VIDEO_CLICK = WM_APP + 2;
@@ -86,6 +87,7 @@ static const wchar_t* kCleanupUndoArg = L"--uninstall-rollback";  // the uninsta
 constexpr UINT_PTR TIMER_GIF = 1;
 constexpr UINT_PTR TIMER_VIDEO_UI = 2;
 constexpr UINT_PTR TIMER_TOAST = 3;
+constexpr UINT_PTR TIMER_RANGE = 20;  // keeps the playback inside the chosen part of the video
 constexpr UINT_PTR TIMER_TRAY = 5;      // retry adding the tray icon (Explorer may still be starting at sign-in)
 constexpr UINT_PTR TIMER_OPEN = 8;      // retry WM_APP_OPEN_PENDING, likewise
 constexpr UINT_PTR TIMER_CLOSE = 6;     // retry WM_CLOSE once a menu / dialog / capture has closed
@@ -105,6 +107,7 @@ enum : UINT {
     ID_DEFAULT_APP, ID_UNREGISTER_TYPES,
     ID_EDIT, ID_OPT_EDIT, ID_SAVE_EDITS, ID_REVEAL,
     ID_ROTATE_LEFT, ID_ROTATE_RIGHT,
+    ID_RANGE, ID_RANGE_START, ID_RANGE_END,
     ID_REC_SOUND, ID_REC_MIC, ID_REC_LIMIT_OFF, ID_REC_LIMIT_ASK,
     ID_DELAY_BASE = 200,   // + index into kDelays
     ID_FIXED_BASE = 220,   // + index into kFixedSizes
@@ -252,6 +255,20 @@ struct App {
     double resumeAt = -1;            // where to continue once the video is loaded (< 0: from the start)
     DWORD vidW = 0, vidH = 0;
     bool seeking = false;
+    // The chosen part of the video, played over and over
+    bool rangeOn = false;
+    double rangeA = 0, rangeB = 0;   // seconds
+    int rangeDrag = 0;               // RANGE_... part being dragged
+    double rangeGrab = 0, rangeA0 = 0, rangeB0 = 0;  // where the drag started
+    bool rangeWasPlaying = false, rangeMoved = false;
+    double rangeAt = 0;              // position before the drag
+    bool rangeFree = false;          // the user went past the end: play on instead of jumping back
+    double rangeSeek = -1;           // position to show as soon as the engine has finished the last seek
+    // Text on top of the video, which covers what the main window draws
+    HWND noticeWnd = nullptr;
+    std::wstring notice;
+    HFONT noticeFont = nullptr;
+    float noticeDpi = 0;
     bool muted = false;
     double volume = 0.8;
 
@@ -304,6 +321,8 @@ struct App {
         std::vector<std::wstring> files;  // what the viewer was showing
         int fileIndex = -1;
         int turns = 0;
+        bool rangeOn = false;
+        double rangeA = 0, rangeB = 0;
         bool fullscreen = false, paused = false;
         double videoPos = 0;
         int gifFrame = 0;
@@ -394,6 +413,15 @@ static bool ReadAllBytes(const std::wstring& path, std::vector<BYTE>& out) {
     }
     CloseHandle(h);
     return ok;
+}
+
+// With tenths, for choosing a part of a video: "1:02.3".
+static std::wstring FormatTenths(double sec) {
+    const long long t = std::llround(std::max(0.0, sec) * 10);
+    wchar_t buf[32];
+    if (t >= 36000) swprintf_s(buf, L"%lld:%02lld:%02lld.%lld", t / 36000, t / 600 % 60, t / 10 % 60, t % 10);
+    else swprintf_s(buf, L"%lld:%02lld.%lld", t / 600, t / 10 % 60, t % 10);
+    return buf;
 }
 
 static std::wstring FormatTime(double sec) {
@@ -854,7 +882,10 @@ static void TogglePlay() {
         Invalidate();
     } else if (g.kind == MediaKind::Video && g.engine) {
         if (g.engine->IsPaused() || g.engine->IsEnded()) {
-            if (g.engine->IsEnded()) g.engine->SetCurrentTime(0);
+            if (g.engine->IsEnded()) {
+                g.engine->SetCurrentTime(g.rangeOn ? g.rangeA : 0);
+                g.rangeFree = false;
+            }
             g.engine->Play();
         } else {
             g.engine->Pause();
@@ -868,7 +899,9 @@ static void SeekBy(double delta) {
     double dur = g.engine->GetDuration();
     double t = g.engine->GetCurrentTime() + delta;
     if (std::isfinite(dur)) t = std::min(t, dur);
-    g.engine->SetCurrentTime(std::max(0.0, t));
+    t = std::max(0.0, t);
+    g.engine->SetCurrentTime(t);
+    g.rangeFree = g.rangeOn && t >= g.rangeB;
     Invalidate();
 }
 
@@ -877,8 +910,171 @@ static void TrackRange(float& x0, float& x1) {
     RECT rc = ClientRect();
     float H = BarHeight();
     x0 = H + 6 * g.dpi;
-    x1 = rc.right - H - 210 * g.dpi;  // time and the turn button
+    x1 = rc.right - H * (g.kind == MediaKind::Video ? 2 : 1) - 210 * g.dpi;  // time and the buttons
     if (x1 < x0 + 40 * g.dpi) x1 = x0 + 40 * g.dpi;
+}
+
+// --- A part of the video, repeated ---
+enum : int { RANGE_START = 1, RANGE_END, RANGE_ALL };
+constexpr double kMinRange = 0.2;
+
+static double VideoLength() {
+    const double d = g.kind == MediaKind::Video && g.engine && g.videoReady ? g.engine->GetDuration() : 0;
+    return std::isfinite(d) ? d : 0;
+}
+
+static void ClearRange() {
+    g.rangeOn = false;
+    g.rangeDrag = 0;
+    g.rangeSeek = -1;
+    KillTimer(g.hwnd, TIMER_RANGE);
+}
+
+static void SetRange(double a, double b) {
+    g.rangeA = a;
+    g.rangeB = b;
+    g.rangeOn = true;
+    g.rangeFree = false;
+    SetTimer(g.hwnd, TIMER_RANGE, 10, nullptr);
+    Invalidate();
+}
+
+static std::wstring RangeText() {
+    return FormatTenths(g.rangeA) + L" ~ " + FormatTenths(g.rangeB) + L"  (" + FormatTenths(g.rangeB - g.rangeA) + L")";
+}
+
+// Starts with ten seconds from the current position (or what the video has).
+static void ToggleRange() {
+    if (g.rangeOn) {
+        ClearRange();
+        ShowToast(L"구간 반복을 껐습니다.");
+        return;
+    }
+    const double len = VideoLength();
+    if (len < kMinRange) return ShowToast(L"동영상을 열었을 때 구간을 반복할 수 있습니다.");
+    const double part = std::min(10.0, len), a = std::clamp(g.engine->GetCurrentTime(), 0.0, len - part);
+    SetRange(a, a + part);
+    ShowToast(L"구간 반복  " + RangeText() + L"\n아래 막대에서 양 끝을 끌면 시작·종료, 가운데를 끌면 전체가 이동합니다.");
+}
+
+// Puts the start or the end at the current position.
+static void SetRangeHere(bool start) {
+    const double len = VideoLength();
+    if (len < kMinRange) return ShowToast(L"동영상을 열었을 때 구간을 정할 수 있습니다.");
+    const double t = std::clamp(g.engine->GetCurrentTime(), 0.0, len);
+    double a = g.rangeOn ? g.rangeA : 0, b = g.rangeOn ? g.rangeB : len;
+    if (start) {
+        a = std::min(t, len - kMinRange);
+        if (b < a + kMinRange) b = len;  // after the old end: a new part begins here
+    } else {
+        b = std::max(t, kMinRange);
+        if (a > b - kMinRange) a = 0;
+    }
+    SetRange(a, b);
+    ShowToast(L"구간 반복  " + RangeText());
+}
+
+// Shows `t` now, or once the engine has finished the seek it is busy with.
+static void RangePreview(double t) {
+    g.rangeSeek = t;
+    if (!g.engine || g.engine->IsSeeking()) return;
+    g.engine->SetCurrentTime(t);
+    g.rangeSeek = -1;
+}
+
+static void OnRangeTimer() {
+    if (!g.rangeOn || !g.engine || !g.videoReady) return;
+    if (g.rangeSeek >= 0) return RangePreview(g.rangeSeek);
+    if (g.rangeDrag || g.seeking || g.engine->IsPaused() || g.engine->IsSeeking()) return;
+    if (g.engine->IsEnded() || (!g.rangeFree && g.engine->GetCurrentTime() >= g.rangeB)) {
+        g.rangeFree = false;
+        const bool ended = g.engine->IsEnded() != FALSE;
+        g.engine->SetCurrentTime(g.rangeA);
+        if (ended) g.engine->Play();
+    }
+}
+
+// The part is drawn in a lane of its own above the track: the track below still seeks.
+static float RangeLaneHeight() { return std::round(17 * g.dpi); }
+
+static void RangeOnScreen(float& xa, float& xb) {
+    float x0, x1;
+    TrackRange(x0, x1);
+    const double len = std::max(VideoLength(), kMinRange);
+    xa = x0 + static_cast<float>((x1 - x0) * std::clamp(g.rangeA / len, 0.0, 1.0));
+    xb = x0 + static_cast<float>((x1 - x0) * std::clamp(g.rangeB / len, 0.0, 1.0));
+}
+
+// The handles lie outside the part, so that even a short one can be grabbed in the middle.
+static int RangeHit(int x, int y) {
+    const float top = ClientRect().bottom - BarHeight();
+    if (!g.rangeOn || VideoLength() <= 0 || !g.errorText.empty() || y < top || y >= top + RangeLaneHeight()) return 0;
+    float xa, xb;
+    RangeOnScreen(xa, xb);
+    const float grip = 12 * g.dpi;
+    if (x < xa - grip || x > xb + grip) return 0;
+    return x < xa ? RANGE_START : x > xb ? RANGE_END : RANGE_ALL;
+}
+
+static double TimeAtX(int x) {
+    float x0, x1;
+    TrackRange(x0, x1);
+    return (x - x0) / (x1 - x0) * VideoLength();
+}
+
+static void RangeDown(int x, int part) {
+    g.rangeDrag = part;
+    g.rangeGrab = TimeAtX(x);
+    g.rangeA0 = g.rangeA;
+    g.rangeB0 = g.rangeB;
+    g.rangeMoved = false;
+    g.rangeAt = g.engine->GetCurrentTime();
+    g.rangeWasPlaying = !g.engine->IsPaused() && !g.engine->IsEnded();
+    g.engine->Pause();
+    SetCapture(g.hwnd);
+    Invalidate();
+}
+
+static void RangeMove(int x) {
+    const double len = VideoLength(), d = TimeAtX(x) - g.rangeGrab;
+    if (d == 0 && !g.rangeMoved) return;  // Windows also reports moves that are none
+    g.rangeMoved = true;
+    if (g.rangeDrag == RANGE_START) {
+        g.rangeA = std::clamp(g.rangeA0 + d, 0.0, std::max(0.0, g.rangeB - kMinRange));
+    } else if (g.rangeDrag == RANGE_END) {
+        g.rangeB = std::clamp(g.rangeB0 + d, std::min(len, g.rangeA + kMinRange), len);
+    } else {
+        const double part = g.rangeB0 - g.rangeA0;
+        g.rangeA = std::clamp(g.rangeA0 + d, 0.0, std::max(0.0, len - part));
+        g.rangeB = g.rangeA + part;
+    }
+    RangePreview(g.rangeDrag == RANGE_END ? g.rangeB : g.rangeA);
+    Invalidate();
+}
+
+static void RangeUp(bool keep) {
+    if (!g.rangeDrag) return;
+    g.rangeDrag = 0;
+    if (!keep) {
+        g.rangeA = g.rangeA0;
+        g.rangeB = g.rangeB0;
+    }
+    if (g.engine) {
+        if (g.rangeA == g.rangeA0 && g.rangeB == g.rangeB0) {  // cancelled or just a click: back to where it was
+            if (g.rangeMoved) {
+                g.rangeSeek = -1;
+                g.engine->SetCurrentTime(g.rangeAt);
+            }
+        } else {
+            g.rangeFree = false;
+            if (g.rangeWasPlaying) {
+                g.rangeSeek = -1;
+                g.engine->SetCurrentTime(g.rangeA);
+            }
+        }
+        if (g.rangeWasPlaying && IsWindowVisible(g.hwnd)) g.engine->Play();
+    }
+    Invalidate();
 }
 
 static void SeekToX(int x) {
@@ -901,6 +1097,7 @@ static void SeekToX(int x) {
     TrackRange(x0, x1);
     double r = std::clamp((x - x0) / (x1 - x0), 0.0f, 1.0f);
     g.engine->SetCurrentTime(r * dur);
+    g.rangeFree = g.rangeOn && r * dur >= g.rangeB;
     Invalidate();
 }
 
@@ -923,6 +1120,7 @@ static void CloseMedia() {
     ShowWindow(g.videoWnd, SW_HIDE);
     g.videoReady = false;
     g.resumeAt = -1;
+    ClearRange();
     g.vidW = g.vidH = 0;
     g.turns = g.imageTurns = 0;
     g.turnRev = 0;
@@ -1177,7 +1375,7 @@ static const wchar_t* kHelpText =
     L"창에 맞춤  0   ·   원본 크기  1   ·   이동  드래그\n"
     L"재생 / 일시정지  Space  (GIF · 동영상)\n"
     L"GIF 프레임 이동  ,  /  .   ·   위치 이동  아래 진행 바 클릭 · 드래그\n"
-    L"동영상 탐색  ← / → (5초)  ·  볼륨  ↑ / ↓ · 휠  ·  음소거  M\n"
+    L"동영상 탐색  ← / → (5초)  ·  볼륨  ↑ / ↓ · 휠  ·  음소거  M  ·  구간 반복  L · 시작  [ · 끝  ]\n"
     L"회전  R · Shift+R  ·  전체 화면  F · 더블클릭  ·  나가기  Esc\n"
     L"화면 캡처  PrtSc 전체 · Alt+PrtSc 활성 창 · Shift+PrtSc 영역\n"
     L"화면 녹화  Ctrl+R 영역 녹화  ·  녹화 중: F9 중지 · Shift+F9 일시정지\n"
@@ -1278,6 +1476,19 @@ static void DrawMediaBar() {
     double dur = gif ? g.gifTotalMs / 1000.0 : g.engine->GetDuration();
     float x0, x1;
     TrackRange(x0, x1);
+    if (g.rangeOn && !gif) {
+        float xa, xb;
+        RangeOnScreen(xa, xb);
+        const float y0 = top + 4 * g.dpi, y1 = top + RangeLaneHeight() - g.dpi, grip = 7 * g.dpi;
+        FillBox(D2D1::RectF(x0, (y0 + y1) / 2 - g.dpi, x1, (y0 + y1) / 2 + g.dpi), D2D1::ColorF(theme::kTrack));
+        FillBox(D2D1::RectF(xa, y0, xb, y1), D2D1::ColorF(theme::kGold, g.rangeDrag == RANGE_ALL ? 0.85f : 0.55f));
+        for (const bool start : { true, false }) {
+            const D2D1_RECT_F h = start ? D2D1::RectF(xa - grip, y0 - g.dpi, xa, y1 + g.dpi) : D2D1::RectF(xb, y0 - g.dpi, xb + grip, y1 + g.dpi);
+            g.brush->SetColor(D2D1::ColorF(g.rangeDrag == (start ? RANGE_START : RANGE_END) ? theme::kInk : theme::kFern));
+            g.rt->FillRoundedRectangle(D2D1::RoundedRect(h, 2 * g.dpi, 2 * g.dpi), g.brush.Get());
+        }
+        cy = top + RangeLaneHeight() + (H - RangeLaneHeight()) / 2;  // the track moves down a little
+    }
     float th = 4 * g.dpi;
     FillBox(D2D1::RectF(x0, cy - th / 2, x1, cy + th / 2), D2D1::ColorF(theme::kTrack));
     if (std::isfinite(dur) && dur > 0) {
@@ -1302,8 +1513,16 @@ static void DrawMediaBar() {
         t += L"프레임 " + std::to_wstring(g.gifIndex + 1) + L" / " + std::to_wstring(g.gifFrames.size());
     else
         t += g.muted ? L"음소거" : (L"볼륨 " + std::to_wstring(static_cast<int>(std::lround(g.volume * 100))) + L"%");
-    DrawLabel(t, g.fontBar.Get(), D2D1::RectF(x1 + 10 * g.dpi, top, rc.right - H, static_cast<float>(rc.bottom)),
+    DrawLabel(t, g.fontBar.Get(), D2D1::RectF(x1 + 10 * g.dpi, top, rc.right - H * (gif ? 1 : 2), static_cast<float>(rc.bottom)),
         D2D1::ColorF(theme::kInk));
+    if (!gif) {
+        const D2D1_RECT_F r = D2D1::RectF(rc.right - 2 * H + 4 * g.dpi, top + 5 * g.dpi, rc.right - H - 4 * g.dpi, rc.bottom - 4 * g.dpi);
+        if (g.rangeOn) {
+            g.brush->SetColor(D2D1::ColorF(theme::kFern));
+            g.rt->FillRoundedRectangle(D2D1::RoundedRect(r, 4 * g.dpi, 4 * g.dpi), g.brush.Get());
+        }
+        DrawLabel(L"\xE8EE", g.fontIcon.Get(), r, D2D1::ColorF(g.rangeOn ? theme::kPearl : VideoLength() > 0 ? theme::kInk : theme::kDisabled));
+    }
     if (CanTurn())
         DrawLabel(L"\xE7AD", g.fontIcon.Get(), D2D1::RectF(rc.right - H, top, static_cast<float>(rc.right), static_cast<float>(rc.bottom)),
             D2D1::ColorF(theme::kInk));
@@ -1905,8 +2124,88 @@ static void FlushPendingNotice() {
     ShowToast(text);
 }
 
+// The video's window covers what we draw, so notices for it are a small window of their own.
+static void UpdateVideoNotice() {
+    std::wstring text;
+    const bool dragging = g.rangeDrag != 0;
+    if (IsWindowVisible(g.videoWnd)) {
+        text = !dragging ? g.toast
+             : g.rangeDrag == RANGE_START ? L"시작 " + FormatTenths(g.rangeA)
+             : g.rangeDrag == RANGE_END   ? L"종료 " + FormatTenths(g.rangeB)
+                                          : RangeText();
+        if (dragging && g.rangeDrag != RANGE_ALL) text += L"   ·   길이 " + FormatTenths(g.rangeB - g.rangeA);
+    }
+    if (text.empty()) {
+        if (!g.notice.empty()) ShowWindow(g.noticeWnd, SW_HIDE);
+        g.notice.clear();
+        return;
+    }
+    if (!g.noticeFont || g.noticeDpi != g.dpi) {
+        if (g.noticeFont) DeleteObject(g.noticeFont);
+        g.noticeFont = CreateFontW(-static_cast<int>(14 * g.dpi), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Malgun Gothic");
+        g.noticeDpi = g.dpi;
+    }
+    const RECT rc = ClientRect();
+    const int pad = static_cast<int>(10 * g.dpi);
+    RECT m{ 0, 0, std::max(100L, rc.right - static_cast<LONG>(60 * g.dpi)), 0 };
+    HDC dc = GetDC(g.noticeWnd);
+    const HGDIOBJ old = SelectObject(dc, g.noticeFont);
+    DrawTextW(dc, text.c_str(), -1, &m, DT_CALCRECT | DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX);
+    SelectObject(dc, old);
+    ReleaseDC(g.noticeWnd, dc);
+    const int w = m.right + pad * 2, h = m.bottom + pad * 2;
+    int x = (rc.right - w) / 2;
+    const int y = static_cast<int>(rc.bottom - BarHeight() - (dragging ? 8 : 20) * g.dpi) - h;
+    if (dragging) {  // above what is being dragged
+        float xa, xb;
+        RangeOnScreen(xa, xb);
+        const float at = g.rangeDrag == RANGE_START ? xa : g.rangeDrag == RANGE_END ? xb : (xa + xb) / 2;
+        x = std::clamp<int>(static_cast<int>(at) - w / 2, 0, std::max<int>(0, rc.right - w));
+    }
+    RECT now{};
+    GetWindowRect(g.noticeWnd, &now);
+    if (now.right - now.left != w || now.bottom - now.top != h) {
+        const int round = static_cast<int>(8 * g.dpi);
+        SetWindowRgn(g.noticeWnd, CreateRoundRectRgn(0, 0, w + 1, h + 1, round, round), FALSE);
+    }
+    SetWindowPos(g.noticeWnd, HWND_TOP, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    if (text != g.notice) InvalidateRect(g.noticeWnd, nullptr, FALSE);
+    g.notice = text;
+}
+
+static LRESULT CALLBACK NoticeWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+    case WM_NCHITTEST: return HTTRANSPARENT;  // clicks go to the video
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hwnd, &ps);
+        RECT r;
+        GetClientRect(hwnd, &r);
+        const HBRUSH back = CreateSolidBrush(theme::Gdi(theme::kPearl)), frame = CreateSolidBrush(theme::Gdi(theme::kGold));
+        FillRect(dc, &r, back);
+        const int round = static_cast<int>(8 * g.dpi);
+        const HRGN rgn = CreateRoundRectRgn(0, 0, r.right + 1, r.bottom + 1, round, round);
+        FrameRgn(dc, rgn, frame, std::max(1, static_cast<int>(g.dpi)), std::max(1, static_cast<int>(g.dpi)));
+        DeleteObject(rgn);
+        DeleteObject(back);
+        DeleteObject(frame);
+        InflateRect(&r, -static_cast<int>(10 * g.dpi), -static_cast<int>(10 * g.dpi));
+        const HGDIOBJ old = SelectObject(dc, g.noticeFont);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, theme::Gdi(theme::kInk));
+        DrawTextW(dc, g.notice.c_str(), -1, &r, DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX);
+        SelectObject(dc, old);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    default: return DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+}
+
 static void DrawToast() {
-    if (g.toast.empty()) return;
+    if (g.toast.empty() || IsWindowVisible(g.videoWnd)) return;
     RECT rc = g.inplace.on ? g.inplace.mon : ClientRect();
     float maxW = std::max(100.0f, rc.right - rc.left - 60 * g.dpi);
     ComPtr<IDWriteTextLayout> layout;
@@ -3503,6 +3802,9 @@ static bool InPlaceBegin(capture::Image& img, capture::Choice& choice, bool wasV
     ip.paused = g.kind == MediaKind::Gif ? g.gifPaused : g.engine && (g.engine->IsPaused() || g.engine->IsEnded());
     ip.videoPos = g.engine ? g.engine->GetCurrentTime() : 0;
     ip.gifFrame = g.gifIndex;
+    ip.rangeOn = g.rangeOn;
+    ip.rangeA = g.rangeA;
+    ip.rangeB = g.rangeB;
     ip.turns = g.kind != MediaKind::Image ? g.turns : g.doc.ViewOnly() && g.turnRev == g.doc.Rev() ? g.imageTurns : 0;
     ip.wasVisible = wasVisible;
     ip.backdrop = std::move(choice.backdrop);
@@ -3579,6 +3881,7 @@ static void InPlaceEnd(const std::wstring& saved) {
         LoadCurrent();
         if (g.kind == MediaKind::Video && g.engine) {  // continue where it was (loads asynchronously)
             g.resumeAt = ip.videoPos;
+            if (ip.rangeOn) SetRange(ip.rangeA, ip.rangeB);
             if (ip.paused) g.engine->SetAutoPlay(FALSE);
         } else if (g.kind == MediaKind::Gif) {
             GifGoto(ip.gifFrame);
@@ -4053,6 +4356,12 @@ static void ShowContextMenu(POINT pt, bool tray = false) {
         L"이미지 편집 (도형 · 글씨 · 모자이크 · 자르기)\tE");
     AppendMenuW(menu, MF_STRING | (CanTurn() ? 0 : MF_GRAYED), ID_ROTATE_RIGHT, L"오른쪽으로 회전\tR");
     AppendMenuW(menu, MF_STRING | (CanTurn() ? 0 : MF_GRAYED), ID_ROTATE_LEFT, L"왼쪽으로 회전\tShift+R");
+    if (g.kind == MediaKind::Video) {
+        const UINT on = VideoLength() > 0 ? 0 : MF_GRAYED;
+        AppendMenuW(menu, MF_STRING | on | (g.rangeOn ? MF_CHECKED : 0), ID_RANGE, L"구간 반복\tL");
+        AppendMenuW(menu, MF_STRING | on, ID_RANGE_START, L"현재 위치를 구간 시작으로\t[");
+        AppendMenuW(menu, MF_STRING | on, ID_RANGE_END, L"현재 위치를 구간 끝으로\t]");
+    }
     AppendMenuW(menu, MF_STRING | imageFlag, ID_COPY, L"클립보드에 복사\tCtrl+C");
     AppendMenuW(menu, MF_STRING | imageFlag, ID_SAVEAS, L"다른 이름으로 저장...\tCtrl+S");
     AppendMenuW(menu, MF_STRING | (g.fileIndex >= 0 ? 0 : MF_GRAYED), ID_REVEAL, L"파일이 있는 폴더 열기");
@@ -4081,6 +4390,11 @@ static void ShowMainWindow() {
 
 // Hides the window to the tray (close button). Playback stops so nothing keeps making sound.
 static void HideToTray() {
+    if (g.rangeDrag) {
+        g.rangeWasPlaying = false;
+        RangeUp(false);
+        ReleaseCapture();
+    }
     if (g.kind == MediaKind::Video && g.engine && !g.engine->IsPaused()) g.engine->Pause();
     if (g.kind == MediaKind::Gif && !g.gifPaused) TogglePlay();
     if (g.fullscreen) ToggleFullscreen();
@@ -4194,6 +4508,9 @@ static void OnCommand(UINT id) {
     case ID_REVEAL: if (g.fileIndex >= 0) RevealFile(g.files[g.fileIndex]); break;
     case ID_EDIT: SetEditMode(!g.edit); break;
     case ID_OPT_EDIT: g.set.editAfterCapture = !g.set.editAfterCapture; SaveSettings(); break;
+    case ID_RANGE: ToggleRange(); break;
+    case ID_RANGE_START: SetRangeHere(true); break;
+    case ID_RANGE_END: SetRangeHere(false); break;
     case ID_ROTATE_LEFT: Turn(-1); break;
     case ID_ROTATE_RIGHT: Turn(1); break;
     case ID_FULLSCREEN: ToggleFullscreen(); break;
@@ -4224,6 +4541,7 @@ static void OnCommand(UINT id) {
 }
 
 static void OnPaint() {
+    UpdateVideoNotice();
     PAINTSTRUCT ps;
     BeginPaint(g.hwnd, &ps);
     if (SUCCEEDED(CreateDeviceResources())) {
@@ -4309,12 +4627,22 @@ static void TopBarHover(int x, int y) {
 }
 
 static bool InTurnButton(int x) { return x >= ClientRect().right - BarHeight(); }
+static bool InRangeButton(int x) {
+    return g.kind == MediaKind::Video && !InTurnButton(x) && x >= ClientRect().right - 2 * BarHeight();
+}
 
 static void OnKey(WPARAM vk) {
     if (EditKey(vk)) return;
     bool ctrl = GetKeyState(VK_CONTROL) < 0;
     if (g.inplace.on) {  // none of the viewer's keys
         if (ctrl && vk == 'C') InPlaceCopy();
+        return;
+    }
+    if (g.rangeDrag) {  // nothing else in the middle of a drag
+        if (vk == VK_ESCAPE) {
+            RangeUp(false);
+            ReleaseCapture();
+        }
         return;
     }
     bool video = g.kind == MediaKind::Video;
@@ -4332,6 +4660,9 @@ static void OnKey(WPARAM vk) {
         if (ctrl) ToggleRecording();
         else Turn(GetKeyState(VK_SHIFT) < 0 ? -1 : 1);
         break;
+    case 'L': if (video) ToggleRange(); break;
+    case VK_OEM_4: if (video) SetRangeHere(true); break;   // [
+    case VK_OEM_6: if (video) SetRangeHere(false); break;  // ]
     case VK_LEFT: if (video) SeekBy(-5); else Navigate(-1); break;
     case VK_RIGHT: if (video) SeekBy(5); else Navigate(1); break;
     case VK_PRIOR: case VK_BACK: Navigate(-1); break;
@@ -4451,7 +4782,11 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         if (TopBarDown(x, y, false) || EditDown(x, y, false)) return 0;
         SetFocus(hwnd);
         if (InMediaBar(y)) {
-            if (x < BarHeight()) {
+            if (const int part = RangeHit(x, y)) {
+                RangeDown(x, part);
+            } else if (InRangeButton(x)) {
+                ToggleRange();
+            } else if (x < BarHeight()) {
                 TogglePlay();
             } else if (InTurnButton(x)) {
                 Turn(1);
@@ -4479,6 +4814,16 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         }
         return 0;
     case WM_SETCURSOR:
+        if (g.rangeOn && LOWORD(lParam) == HTCLIENT && reinterpret_cast<HWND>(wParam) == hwnd) {
+            POINT p{};
+            GetCursorPos(&p);
+            ScreenToClient(hwnd, &p);
+            const int part = g.rangeDrag ? g.rangeDrag : RangeHit(p.x, p.y);
+            if (part) {
+                SetCursor(LoadCursorW(nullptr, part == RANGE_ALL ? IDC_SIZEALL : IDC_SIZEWE));
+                return TRUE;
+            }
+        }
         if (g.edit && LOWORD(lParam) == HTCLIENT && reinterpret_cast<HWND>(wParam) == hwnd) {
             POINT p{};
             GetCursorPos(&p);
@@ -4504,7 +4849,9 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
     case WM_MOUSEMOVE:
         TopBarHover(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
         if (EditMove(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam))) return 0;
-        if (g.seeking) {
+        if (g.rangeDrag) {
+            RangeMove(GET_X_LPARAM(lParam));
+        } else if (g.seeking) {
             SeekToX(GET_X_LPARAM(lParam));
         } else if (g.dragging && g.dragOutReady) {
             if (std::abs(GET_X_LPARAM(lParam) - g.dragStart.x) > GetSystemMetrics(SM_CXDRAG) ||
@@ -4526,6 +4873,11 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             if (msg == WM_LBUTTONUP) ReleaseCapture();
             return 0;
         }
+        if (g.rangeDrag) {
+            RangeUp(true);
+            if (msg == WM_LBUTTONUP) ReleaseCapture();
+            return 0;
+        }
         if (g.seeking || g.dragging) {
             const bool wasSeeking = g.seeking;
             g.seeking = g.dragging = false;
@@ -4544,6 +4896,8 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         }
         if (!InMediaBar(GET_Y_LPARAM(lParam))) ToggleFullscreen();
         else if (InTurnButton(GET_X_LPARAM(lParam))) Turn(1);
+        else if (const int part = RangeHit(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam))) RangeDown(GET_X_LPARAM(lParam), part);
+        else if (InRangeButton(GET_X_LPARAM(lParam))) ToggleRange();
         return 0;
     case WM_APP_VIDEO_CLICK:
         if (GetTickCount64() - g.helpClickAt < GetDoubleClickTime()) return 0;  // second half of a double click on the help
@@ -4601,6 +4955,8 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             if (g.modal > 0 || g.capturing) return 0;
             KillTimer(hwnd, TIMER_CLOSE);
             PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        } else if (wParam == TIMER_RANGE) {
+            OnRangeTimer();
         } else if (wParam == TIMER_TOAST) {
             KillTimer(hwnd, TIMER_TOAST);
             g.toast.clear();
@@ -4683,7 +5039,10 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         case MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA:
             g.videoReady = true;
             g.engine->GetNativeVideoSize(&g.vidW, &g.vidH);
-            if (g.resumeAt >= 0) g.engine->SetCurrentTime(g.resumeAt);
+            if (g.resumeAt >= 0) {
+                g.engine->SetCurrentTime(g.resumeAt);
+                g.rangeFree = g.rangeOn && g.resumeAt >= g.rangeB;
+            }
             g.resumeAt = -1;
             LayoutVideo();
             Invalidate();
@@ -4883,6 +5242,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     vc.hbrBackground = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
     vc.lpszClassName = kVideoClass;
     RegisterClassExW(&vc);
+    vc.lpfnWndProc = NoticeWndProc;
+    vc.style = 0;
+    vc.lpszClassName = kNoticeClass;
+    RegisterClassExW(&vc);
 
     g.dpi = GetDpiForSystem() / 96.0f;
     g.hwnd = CreateWindowExW(WS_EX_ACCEPTFILES, kMainClass, kAppName, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
@@ -4904,6 +5267,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
 
     g.videoWnd = CreateWindowExW(0, kVideoClass, nullptr, WS_CHILD | WS_CLIPSIBLINGS, 0, 0, 1, 1,
         g.hwnd, nullptr, hInst, nullptr);
+
+    g.noticeWnd = CreateWindowExW(0, kNoticeClass, nullptr, WS_CHILD | WS_CLIPSIBLINGS, 0, 0, 1, 1, g.hwnd, nullptr, hInst, nullptr);
 
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
