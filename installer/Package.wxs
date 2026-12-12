@@ -3,7 +3,9 @@
   BeetleView MSI (WiX Toolset v5).
   - Installs BeetleView.exe to Program Files\BeetleView (per machine)
   - Start menu shortcut "BeetleView (비틀뷰)" so Windows search finds it by either name
-  - Newer versions upgrade in place (MajorUpgrade); UpgradeCode must never change.
+  - Desktop shortcut for all users
+  - Setup wizard: see InstallerUI.wxs
+  - Newer versions (and rebuilds of the same version) upgrade in place (MajorUpgrade); UpgradeCode must never change.
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Package Name="BeetleView (비틀뷰)"
@@ -15,7 +17,8 @@
            Scope="perMachine">
     <SummaryInformation Description="BeetleView - 이미지 · GIF · 동영상 뷰어와 화면 캡처 · 녹화" />
 
-    <MajorUpgrade DowngradeErrorMessage="더 새로운 버전의 BeetleView가 이미 설치되어 있습니다." />
+    <MajorUpgrade AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="더 새로운 버전의 BeetleView가 이미 설치되어 있습니다." />
     <MediaTemplate EmbedCab="yes" />
 
     <Icon Id="AppIcon.ico" SourceFile="$(var.IconPath)" />
@@ -27,6 +30,21 @@
       <Directory Id="INSTALLFOLDER" Name="BeetleView" />
     </StandardDirectory>
     <StandardDirectory Id="ProgramMenuFolder" />
+    <StandardDirectory Id="DesktopFolder" />
+
+    <UIRef Id="BeetleViewUI" />
+
+    <!-- Upgrades reinstall everything. If an earlier version created the desktop shortcut (marker) but it is gone,
+         the user deleted it: do not bring it back. -->
+    <Property Id="DESKTOPSHORTCUTMARKER" Secure="yes">
+      <RegistrySearch Id="DesktopShortcutMarker" Root="HKLM" Key="Software\BeetleView\Installer" Name="DesktopShortcutOffered"
+                      Type="raw" />
+    </Property>
+    <Property Id="DESKTOPSHORTCUTFILE" Secure="yes">
+      <DirectorySearch Id="DesktopShortcutDir" Path="[DesktopFolder]" Depth="0">
+        <FileSearch Id="DesktopShortcutFile" Name="BeetleView (비틀뷰).lnk" />
+      </DirectorySearch>
+    </Property>
 
     <Feature Id="Main" Title="BeetleView">
       <Component Id="BeetleViewExe" Directory="INSTALLFOLDER">
@@ -41,6 +59,21 @@
                   WorkingDirectory="INSTALLFOLDER"
                   Icon="AppIcon.ico" />
         <RegistryValue Root="HKCU" Key="Software\BeetleView\Installer" Name="StartMenuShortcut" Type="integer" Value="1"
+                       KeyPath="yes" />
+      </Component>
+      <Component Id="DesktopShortcutMarker" Directory="INSTALLFOLDER">
+        <RegistryValue Root="HKLM" Key="Software\BeetleView\Installer" Name="DesktopShortcutOffered" Type="integer" Value="1"
+                       KeyPath="yes" />
+      </Component>
+      <Component Id="DesktopShortcut" Directory="DesktopFolder"
+                 Condition="NOT DESKTOPSHORTCUTMARKER OR DESKTOPSHORTCUTFILE">
+        <Shortcut Id="DesktopShortcut"
+                  Name="BeetleView (비틀뷰)"
+                  Description="이미지 · GIF · 동영상 뷰어와 화면 캡처 · 녹화"
+                  Target="[INSTALLFOLDER]BeetleView.exe"
+                  WorkingDirectory="INSTALLFOLDER"
+                  Icon="AppIcon.ico" />
+        <RegistryValue Root="HKCU" Key="Software\BeetleView\Installer" Name="DesktopShortcut" Type="integer" Value="1"
                        KeyPath="yes" />
       </Component>
     </Feature>

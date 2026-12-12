@@ -4,7 +4,13 @@
     <ProductVersion Condition="'$(ProductVersion)' == ''">0.0.0</ProductVersion>
     <OutputName>BeetleView-$(ProductVersion)</OutputName>
     <InstallerPlatform>x64</InstallerPlatform>
+    <!-- ICE61: replacing a rebuild of the same version is intended (AllowSameVersionUpgrades). -->
+    <SuppressIces>ICE61</SuppressIces>
+    <Cultures>ko-KR</Cultures>
     <OutputPath>..\build\installer\</OutputPath>
     <DefineConstants>Version=$(ProductVersion);ExePath=..\build\BeetleView.exe;IconPath=..\assets\beetleview.ico</DefineConstants>
   </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="WixToolset.UI.wixext" Version="5.0.2" />
+  </ItemGroup>
 </Project>

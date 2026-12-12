@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Setup wizard built from the stock WixUI dialogs, without a license page.
+  - Install / upgrade: Welcome -> Ready -> Progress -> Finished (with "run BeetleView")
+  - Already installed: Maintenance welcome -> Repair / Remove -> Ready -> Progress -> Finished
+  Text overrides are in ko-KR.wxl.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Fragment>
+    <UI Id="BeetleViewUI">
+      <!-- Windows Installer falls back to Gulim when given the English name "Malgun Gothic". -->
+      <TextStyle Id="WixUI_Font_Normal" FaceName="맑은 고딕" Size="9" />
+      <TextStyle Id="WixUI_Font_Bigger" FaceName="맑은 고딕" Size="12" />
+      <TextStyle Id="WixUI_Font_Title" FaceName="맑은 고딕" Size="9" Bold="yes" />
+      <Property Id="DefaultUIFont" Value="WixUI_Font_Normal" />
+
+      <DialogRef Id="ErrorDlg" />
+      <DialogRef Id="FatalError" />
+      <DialogRef Id="FilesInUse" />
+      <DialogRef Id="MsiRMFilesInUse" />
+      <DialogRef Id="PrepareDlg" />
+      <DialogRef Id="ProgressDlg" />
+      <DialogRef Id="ResumeDlg" />
+      <DialogRef Id="UserExit" />
+
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg" Condition="NOT Installed" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Condition="NOT Installed" />
+
+      <Publish Dialog="MaintenanceWelcomeDlg" Control="Next" Event="NewDialog" Value="MaintenanceTypeDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="RepairButton" Event="NewDialog" Value="VerifyReadyDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="RemoveButton" Event="NewDialog" Value="VerifyReadyDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="Back" Event="NewDialog" Value="MaintenanceWelcomeDlg" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="MaintenanceTypeDlg" Condition="Installed" />
+
+      <!-- The checkbox is only shown on install / upgrade, so never launch after repair or remove. -->
+      <Publish Dialog="ExitDialog" Control="Finish" Event="DoAction" Value="LaunchBeetleView" Order="1"
+               Condition="WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 AND NOT Installed" />
+      <Publish Dialog="ExitDialog" Control="Finish" Event="EndDialog" Value="Return" Order="999" />
+    </UI>
+    <UIRef Id="WixUI_Common" />
+
+    <!-- There is only one feature: no "Change" in the wizard or in the app list. -->
+    <Property Id="ARPNOMODIFY" Value="1" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALTEXT" Value="!(loc.InstallFinished)" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="!(loc.LaunchBeetleView)" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
+
+    <!-- Runs from the wizard, i.e. as the normal user rather than the elevated installer service. -->
+    <CustomAction Id="LaunchBeetleView" Directory="INSTALLFOLDER" ExeCommand="&quot;[INSTALLFOLDER]BeetleView.exe&quot;"
+                  Execute="immediate" Return="asyncNoWait" />
+  </Fragment>
+</Wix>

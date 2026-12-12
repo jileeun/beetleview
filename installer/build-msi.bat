@@ -13,6 +13,8 @@ if not defined VER (
 )
 
 dotnet build installer\BeetleView.Installer.wixproj -c Release -p:ProductVersion=%VER% -nologo -v:minimal || exit /b 1
+rem WiX puts localized builds in a culture folder; there is only one language, so move it up.
+move /y "build\installer\ko-KR\BeetleView-%VER%.msi" "build\installer\" >nul || exit /b 1
 
 echo.
 echo Built: build\installer\BeetleView-%VER%.msi
