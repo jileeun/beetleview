@@ -2,7 +2,7 @@
 
 <img src="assets/beetleview.png" width="96" alt="BeetleView 아이콘">
 
-**현재 버전: 0.6.2** · 변경 내역은 [CHANGELOG.md](CHANGELOG.md)
+**현재 버전: 0.6.3** · 변경 내역은 [CHANGELOG.md](CHANGELOG.md)
 
 Windows용 가벼운 미디어 뷰어 + 화면 캡처 도구입니다. C++로 작성했고, 외부 라이브러리 없이 Windows 기본 API(Win32, Direct2D, WIC, Media Foundation)만 사용합니다.
 
@@ -103,7 +103,7 @@ Visual Studio 2022의 **"C++를 사용한 데스크톱 개발"** 워크로드가
 설치 파일(MSI) 만들기 — .NET SDK가 필요합니다(WiX Toolset 5는 빌드할 때 NuGet에서 자동으로 받습니다):
 
 ```powershell
-.\installer\build-msi.bat   # → build\installer\BeetleView-<버전>.msi
+.\installer\build-msi.bat   # → build\installer\BeetleView-<버전>.msi (이전 버전 MSI는 지우고 최신만 남김)
 ```
 
 CMake를 쓸 경우:
