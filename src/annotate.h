@@ -16,8 +16,8 @@
 
 namespace annotate {
 
-enum class Tool { Select, Rect, Ellipse, Arrow, Line, Pen, Marker, Text, Number, Mosaic };
-constexpr int kToolCount = 10;
+enum class Tool { Select, Rect, Ellipse, Arrow, Line, Pen, Marker, Text, Number, Mosaic, Crop };  // Crop never becomes an item
+constexpr int kToolCount = 11;
 
 struct Item {
     Tool type = Tool::Rect;
@@ -42,6 +42,11 @@ public:
     // The items without a new undo step, to continue the change that was recorded last.
     std::vector<Item>& Continue();
     void CancelChange();  // takes back the last Change() for good
+    // Cropping is part of the history too: the image after it (null = the original) and where its corner lies
+    // in the original. Call after Change(), with the items already moved.
+    void SetImage(IWICBitmap* image, POINT origin) { cur_.image = image; cur_.origin = origin; }
+    IWICBitmap* Image() const { return cur_.image.Get(); }
+    POINT Origin() const { return cur_.origin; }
     bool CanUndo() const { return !undo_.empty(); }
     bool CanRedo() const { return !redo_.empty(); }
     void Undo();
@@ -50,6 +55,8 @@ public:
 private:
     struct State {
         std::vector<Item> items;
+        Microsoft::WRL::ComPtr<IWICBitmap> image;
+        POINT origin{};
         unsigned rev = 0;  // identifies the content, so undoing back to the saved state is not "dirty"
     };
     State cur_;
