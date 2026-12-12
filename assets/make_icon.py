@@ -1,7 +1,8 @@
 """Draws the BeetleView app icon (a cute green beetle) and writes assets/beetleview.ico.
 
 Rendered once at 1024 px and downscaled, so every size in the .ico comes from the same drawing.
-Run:  python assets/make_icon.py
+Needs Pillow:  pip install pillow
+Run:           python assets/make_icon.py
 """
 from pathlib import Path
 from PIL import Image, ImageDraw, ImageFilter
