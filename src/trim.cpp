@@ -250,7 +250,8 @@ struct Track {
 
     // The part to keep
     bool used = false;
-    u64 first = 0, last = 0;
+    u64 first = 0, last = 0, count = 0;
+    u32 skip = 0;  // of the first sample's duration
     i64 firstDts = 0, firstPts = 0, endPts = 0, length = 0;
     Runs outStts, outCtts;
     std::vector<u32> outSync, outSizes;
@@ -381,13 +382,24 @@ struct Track {
         return found;
     }
 
+    // Subtitles, chapters, metadata. Not a time code, which counts from the start of its sample.
+    bool IsText() const { return handler != CC("soun") && handler != CC("vide") && handler != CC("tmcd"); }
+
     void SampleAt(double t) {
+        u32 delta = 0;
         Walk([&](const Sample& s) {
             if (s.index && Seconds(s.dts) > t) return false;
             first = s.index;
             firstDts = firstPts = s.dts;
+            delta = s.delta;
             return true;
         });
+        // A subtitle or a chapter can last for minutes: only what is left of it, so that the track begins with the others.
+        if (!IsText()) return;
+        const i64 gone = mediaStart + std::llround((t - delay) * scale) - firstDts;
+        if (gone <= 0 || gone >= delta) return;
+        skip = static_cast<u32>(gone);
+        firstDts = firstPts = firstDts + gone;
     }
 
     void Select(double to) {
@@ -404,28 +416,37 @@ struct Track {
             ++v.back().first;
         };
         endPts = std::numeric_limits<i64>::min();
-        u32 chunk = 0;
+        u32 chunk = 0, delta = 0;
+        u64 next = 0;  // where the last kept sample ends in the file
         bool shifted = false;
         Walk([&](const Sample& s) {
             if (s.index < first) return true;
             if (s.index > last) return false;
-            run(outStts, s.delta);
+            length += s.delta;
+            if (hasSync && count && s.pts < firstPts) {  // shown before the key frame: needs pictures that are left out
+                delta += s.delta;               // the one before lasts longer, so that the rest stays in place
+                return true;
+            }
+            if (count++) run(outStts, delta);
+            delta = s.delta - (count == 1 ? skip : 0);
             run(outCtts, static_cast<u32>(static_cast<int32_t>(s.shift)));
             shifted |= s.shift != 0;
-            if (hasSync && s.sync) outSync.push_back(static_cast<u32>(s.index - first + 1));
+            if (hasSync && s.sync) outSync.push_back(static_cast<u32>(count));
             if (!fixedSize) outSizes.push_back(s.size);
-            if (outChunks.empty() || chunk != s.chunk) {
+            if (outChunks.empty() || chunk != s.chunk || next != s.offset) {
                 outChunks.emplace_back();
                 outChunks.back().src = s.offset;
                 outChunks.back().entry = s.entry;
             }
             chunk = s.chunk;
+            next = s.offset + s.size;
             outChunks.back().bytes += s.size;
             ++outChunks.back().samples;
-            length += s.delta;
             endPts = std::max<i64>(endPts, s.pts + s.delta);
             return true;
         });
+        run(outStts, delta);
+        length -= skip;
         if (!shifted) outCtts.clear();
     }
 
@@ -470,7 +491,7 @@ struct Track {
         Set(sc.data() + 4, n, 4);
         Bytes& sz = leaf(CC("stsz"), 0);
         Put(sz, Get(old.Need(CC("stsz")).data.data() + 4, 4), 4);  // as it was: uncompressed QuickTime sound says 1
-        Put(sz, last - first + 1, 4);
+        Put(sz, count, 4);
         for (const u32 s : outSizes) Put(sz, s, 4);
         return out;
     }
@@ -497,6 +518,51 @@ void TurnTrack(Bytes& tkhd, int turns) {
     set(4, d);
     set(6, x);
     set(7, y);
+}
+
+// Nero chapters ("chpl" in the user data) carry movie times of their own: 100 ns units, each with a name. Keeps those
+// of the part, and the one it begins in.
+void TrimChapters(Bytes& udta, double from, double to) {
+    Bytes out;
+    size_t at = 0;
+    while (udta.size() - at >= 8) {
+        const uint8_t* p = udta.data() + at;
+        const u64 size = Get(p, 4);
+        if (size < 8 || size > udta.size() - at) break;
+        at += static_cast<size_t>(size);
+        if (Get(p + 4, 4) != CC("chpl")) {
+            out.insert(out.end(), p, p + size);
+            continue;
+        }
+        const size_t head = size > 8 && p[8] ? 17 : 13;  // with the count in its last byte
+        if (size < head) continue;
+        Bytes list, open;
+        u32 n = 0;
+        u64 pos = head;
+        for (int left = p[head - 1]; left && size - pos >= 9 && size - pos - 9 >= p[pos + 8]; --left) {
+            const double time = static_cast<double>(Get(p + pos, 8)) / 1e7 - from;
+            Bytes one;
+            Put(one, static_cast<u64>(std::llround(std::clamp(time, 0.0, 1e9) * 1e7)), 8);
+            one.insert(one.end(), p + pos + 8, p + pos + 9 + p[pos + 8]);
+            pos += one.size();
+            if (time <= 0) {
+                open = std::move(one);
+            } else if (time < to - from) {
+                list.insert(list.end(), one.begin(), one.end());
+                ++n;
+            }
+        }
+        if (!open.empty()) ++n;
+        if (!n) continue;
+        const size_t box = out.size();
+        out.insert(out.end(), p, p + head);
+        out.insert(out.end(), open.begin(), open.end());
+        out.insert(out.end(), list.begin(), list.end());
+        Set(out.data() + box, out.size() - box, 4);
+        out[box + head - 1] = static_cast<uint8_t>(n);
+    }
+    out.insert(out.end(), udta.begin() + at, udta.end());  // QuickTime may end the list with four zero bytes
+    udta = std::move(out);
 }
 
 void TrimMp4(Reader& in, Writer& out, trim::Job& job) {
@@ -560,7 +626,7 @@ void TrimMp4(Reader& in, Writer& out, trim::Job& job) {
     std::vector<Chunk*> order;
     for (Track& t : tracks) {
         if (job.cancel) Stop(L"");
-        if (&t != main && !(t.handler == CC("vide") && t.KeyFrame(from))) t.SampleAt(lead);
+        if (&t != main && !(t.handler == CC("vide") && t.KeyFrame(from))) t.SampleAt(t.IsText() ? from : lead);
         t.Select(to);
         for (Chunk& c : t.outChunks) {
             order.push_back(&c);
@@ -584,6 +650,7 @@ void TrimMp4(Reader& in, Writer& out, trim::Job& job) {
     for (Box& k : moov.kids) {
         if (k.type != CC("trak")) {
             head.kids.push_back(k);
+            if (k.type == CC("udta")) TrimChapters(head.kids.back().data, from, to);
             continue;
         }
         Track& t = tracks[index++];
@@ -681,7 +748,7 @@ void TrimMp4(Reader& in, Writer& out, trim::Job& job) {
 constexpr u32 kEbml = 0x1A45DFA3, kSegment = 0x18538067, kSeekHead = 0x114D9B74, kInfo = 0x1549A966, kTracks = 0x1654AE6B,
               kCluster = 0x1F43B675, kCues = 0x1C53BB6B, kTags = 0x1254C367, kAttachments = 0x1941A469, kChapters = 0x1043A770,
               kTimestamp = 0xE7, kSimpleBlock = 0xA3, kBlockGroup = 0xA0, kBlock = 0xA1, kReference = 0xFB, kScale = 0x2AD7B1,
-              kDuration = 0x4489;
+              kDuration = 0x4489, kBlockDuration = 0x9B;
 
 bool IsTop(u32 id) {
     return id == kSeekHead || id == kInfo || id == kTracks || id == kCluster || id == kCues || id == kTags || id == kAttachments || id == kChapters;
@@ -738,7 +805,7 @@ struct MkvBlock {
     El el;
     u64 stamp = 0;  // where its 16-bit time is
     u64 track = 0;
-    i64 time = 0;
+    i64 time = 0, duration = 0;  // 0 if not given
     bool key = false;
 };
 
@@ -763,6 +830,7 @@ u64 WalkCluster(Reader& in, const El& cluster, i64& time, F fn) {
                 const El k = ReadEl(in, p, e.end);
                 if (k.id == kBlock) data = k;
                 if (k.id == kReference) b.key = false;
+                if (k.id == kBlockDuration) b.duration = static_cast<i64>(std::min<u64>(ReadUint(in, k), 1ull << 40));
                 p = k.end;
             }
         }
@@ -802,9 +870,19 @@ void TrimMkv(Reader& in, Writer& out, trim::Job& job) {
     }
     if (!info.id || !tracks.id || !firstCluster) Broken();
     Bytes newInfo;
+    double oldDuration = 0;
     for (u64 at = info.data; at + 2 <= info.end;) {
         const El e = ReadEl(in, at, info.end);
         if (e.id == kScale) scale = ReadUint(in, e);
+        if (e.id == kDuration && e.end - e.data == 4) {
+            const u32 v = static_cast<u32>(ReadUint(in, e));
+            float f = 0;
+            std::memcpy(&f, &v, sizeof(f));
+            oldDuration = f;
+        } else if (e.id == kDuration && e.end - e.data == 8) {
+            const u64 v = ReadUint(in, e);
+            std::memcpy(&oldDuration, &v, sizeof(v));
+        }
         // Not what belongs to the old file: checksum, duration, IDs and names of it and its neighbours
         bool keep = true;
         for (const u32 id : { 0xBFu, 0xECu, kDuration, 0x73A4u, 0x7384u, 0x3CB923u, 0x3C83ABu, 0x3EB923u, 0x3E83BBu, 0x4444u })
@@ -818,6 +896,7 @@ void TrimMkv(Reader& in, Writer& out, trim::Job& job) {
         at = e.end;
     }
     if (!scale) Broken();
+    std::vector<u64> subtitles;
     for (u64 at = tracks.data; at + 2 <= tracks.end;) {
         const El e = ReadEl(in, at, tracks.end);
         at = e.end;
@@ -830,6 +909,7 @@ void TrimMkv(Reader& in, Writer& out, trim::Job& job) {
             p = k.end;
         }
         if (type == 1 && !video) video = number;
+        if (type == 0x11) subtitles.push_back(number);
     }
     if (!video) Stop(L"영상 트랙을 찾을 수 없습니다.");
 
@@ -846,6 +926,16 @@ void TrimMkv(Reader& in, Writer& out, trim::Job& job) {
         }
     };
 
+    // Subtitles that are still shown when the new file begins
+    std::vector<MkvBlock> held;
+    const auto isSubtitle = [&](const MkvBlock& b) { return std::find(subtitles.begin(), subtitles.end(), b.track) != subtitles.end(); };
+    const auto hold = [&](const MkvBlock& b) {
+        if (b.duration && isSubtitle(b) && (held.empty() || held.back().el.at < b.el.at)) held.push_back(b);
+    };
+    const auto release = [&](i64 time) {
+        held.erase(std::remove_if(held.begin(), held.end(), [&](const MkvBlock& b) { return b.time + b.duration <= time; }), held.end());
+    };
+
     // Last key frame at or before the start
     u64 keyCluster = 0, keyBlock = 0;
     i64 key = 0;
@@ -853,6 +943,7 @@ void TrimMkv(Reader& in, Writer& out, trim::Job& job) {
         i64 time = 0;
         bool go = true;
         next = WalkCluster(in, c, time, [&](const MkvBlock& b) {
+            hold(b);
             if (b.track != video || !b.key) return true;
             if (keyCluster && b.time > from) {
                 go = false;
@@ -861,6 +952,7 @@ void TrimMkv(Reader& in, Writer& out, trim::Job& job) {
             keyCluster = c.at;
             keyBlock = b.el.at;
             key = b.time;
+            release(key);
             return true;
         });
         return go && (!keyCluster || time <= from);
@@ -869,16 +961,21 @@ void TrimMkv(Reader& in, Writer& out, trim::Job& job) {
     // Last picture shown before the end: those stored before it may be shown later, but are needed to decode it.
     u64 lastVideo = 0;
     i64 endTime = key;
+    bool beyond = false;  // the original goes on after the end
     clusters(keyCluster, [&](const El& c, u64& next) {
         i64 time = 0;
         next = WalkCluster(in, c, time, [&](const MkvBlock& b) {
             if (b.track == video && b.el.at >= keyBlock && b.time < to) lastVideo = b.el.at;
-            if (b.time < to) endTime = std::max(endTime, b.time);
+            if (b.time < key) hold(b);
+            if (b.time >= to) beyond = true;
+            else if (!isSubtitle(b)) endTime = std::max(endTime, b.time + b.duration);
             return true;
         });
         return time <= to + margin;
     });
     if (!lastVideo) Stop(L"고른 구간에 영상이 없습니다.");
+    release(key);
+    held.erase(std::remove_if(held.begin(), held.end(), [&](const MkvBlock& b) { return b.time >= key; }), held.end());
 
     // Header. The segment's size and the positions in the seek head are filled in at the end.
     Bytes head(static_cast<size_t>(ebml.end));
@@ -905,7 +1002,11 @@ void TrimMkv(Reader& in, Writer& out, trim::Job& job) {
     const Bytes blank = seekHead();
     head.insert(head.end(), blank.begin(), blank.end());
     seek[0].second = head.size() - origin;
-    const double duration = static_cast<double>(std::min(to, endTime + std::llround(0.04 * unit)) - key);
+    if (!beyond) {  // up to the end of the original, which says how long the last picture is shown
+        if (oldDuration > static_cast<double>(endTime)) endTime = oldDuration < static_cast<double>(to) ? std::llround(oldDuration) : to;
+        else endTime += std::llround(0.04 * unit);
+    }
+    const double duration = static_cast<double>((beyond ? to : std::min(to, endTime)) - key);
     u64 bits = 0;
     std::memcpy(&bits, &duration, sizeof(bits));
     PutId(newInfo, kDuration);
@@ -947,6 +1048,21 @@ void TrimMkv(Reader& in, Writer& out, trim::Job& job) {
         out.Write(body);
         body.clear();
     };
+    // A subtitle from before the key frame, shown from the beginning for what is left of its time
+    const auto putHeld = [&](const MkvBlock& b) {
+        Bytes group;
+        for (u64 at = b.el.data; at + 2 <= b.el.end;) {
+            const El k = ReadEl(in, at, b.el.end);
+            at = k.end;
+            if (k.id == kBlockDuration || k.id == 0xBF) continue;  // 0xBF: checksum
+            const size_t old = group.size(), n = static_cast<size_t>(k.end - k.at);
+            group.resize(old + n);
+            in.Read(k.at, group.data() + old, n);
+            if (k.id == kBlock) Set(group.data() + old + (b.stamp - k.at), static_cast<u64>(-base) & 0xFFFF, 2);
+        }
+        PutUint(group, kBlockDuration, static_cast<u64>(b.time + b.duration - key));
+        PutMaster(body, kBlockGroup, group);
+    };
     clusters(keyCluster, [&](const El& c, u64& next) {
         i64 time = 0;
         next = WalkCluster(in, c, time, [&](const MkvBlock& b) {
@@ -961,6 +1077,9 @@ void TrimMkv(Reader& in, Writer& out, trim::Job& job) {
             in.Read(b.el.at, body.data() + at, n);
             Set(body.data() + at + (b.stamp - b.el.at), static_cast<u64>(rel) & 0xFFFF, 2);
             if (mine && b.key && cueTime < 0) cueTime = b.time - key;
+            if (b.el.at == keyBlock) {
+                for (const MkvBlock& s : held) putHeld(s);
+            }
             if (body.size() > (32u << 20)) flush();
             return true;
         });
