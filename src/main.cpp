@@ -480,8 +480,8 @@ static bool HasMediaBar() {
     return (g.kind == MediaKind::Video || g.kind == MediaKind::Gif) && g.errorText.empty();
 }
 
-// While something is open: name and version, "about", help and menu along the top. Full screen shows only the picture.
-static float TopBarHeight() { return g.kind == MediaKind::None || g.fullscreen || g.inplace.on ? 0.0f : std::round(32.0f * g.dpi); }
+// Menus, name and version, "about" and help along the top, also on the start screen. Full screen shows only the picture.
+static float TopBarHeight() { return g.fullscreen || g.inplace.on ? 0.0f : std::round(32.0f * g.dpi); }
 
 static float TopInset();  // what the bars at the top take: the above, and the toolbar while editing
 static void EndTextEdit(bool keep);
@@ -1660,8 +1660,16 @@ static HICON LoadAppIcon(int px);
 static void DrawWelcome() {
     RECT rc = ClientRect();
     float w = static_cast<float>(rc.right), h = static_cast<float>(rc.bottom);
-    const float u = g.dpi, badge = h >= 560 * u ? 104 * u : 0;  // no room for the emblem in a low window
-    float top = h / 2 - 195 * u + badge / 2;
+    const float inset = TopInset(), room = h - inset;
+    const float u = g.dpi;
+    ComPtr<IDWriteTextLayout> help;  // from the top down: centred, a text too long for its box would cover the title
+    if (FAILED(g.dwrite->CreateTextLayout(kHelpText, static_cast<UINT32>(wcslen(kHelpText)), g.fontCenter.Get(), w, 400 * u, &help))) return;
+    help->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+    DWRITE_TEXT_METRICS m{};  // long lines wrap in a narrow window
+    help->GetMetrics(&m);
+    const float text = 90 * u + m.height;
+    const float badge = room >= text + 124 * u ? 104 * u : 0;  // no room for the emblem in a low window
+    const float top = inset + std::max(0.0f, (room - text - badge) / 2) + badge;
     const float f = std::min(w * 0.42f, h * 0.75f);
     DrawFern({ -0.02f * w, h + 0.05f * f }, { f * 0.42f, h - f }, -0.16f, f * 0.24f, 0.20f);
     DrawFern({ w * 1.02f, -0.05f * f }, { w - f * 0.42f, f }, -0.16f, f * 0.24f, 0.20f);
@@ -1684,19 +1692,19 @@ static void DrawWelcome() {
     DrawLabel(L"BeetleView", g.fontTitle.Get(), D2D1::RectF(0, top, w, top + 50 * g.dpi), D2D1::ColorF(theme::kFern));
     DrawLabel(L"이미지 · GIF · 동영상 뷰어 · 화면 캡처     v" BEETLEVIEW_VERSION_WSTRING, g.fontCenter.Get(),
         D2D1::RectF(0, top + 50 * g.dpi, w, top + 80 * g.dpi), D2D1::ColorF(theme::kInkSoft));
-    DrawLabel(kHelpText, g.fontCenter.Get(), D2D1::RectF(0, top + 90 * g.dpi, w, top + 400 * g.dpi), D2D1::ColorF(theme::kInk));
+    g.brush->SetColor(D2D1::ColorF(theme::kInk));
+    g.rt->DrawTextLayout({ 0, top + 90 * u }, help.Get(), g.brush.Get());
 }
 
 // --- The bar at the top ---
-enum : int { TB_FILE, TB_CAPTURE, TB_RECORD, TB_ABOUT, TB_HELP, TB_MENU, kTopButtonCount };
+enum : int { TB_MENU, TB_FILE, TB_CAPTURE, TB_RECORD, TB_ABOUT, TB_HELP, kTopButtonCount };
 
-// Menus on the left (if there is room; the menu button has everything), the rest on the right.
+// Menus on the left (without room only the menu button, which has everything), the rest on the right.
 static RECT TopButtonRect(int i) {
     const int w = static_cast<int>(88 * g.dpi), width = ClientRect().right, bottom = static_cast<int>(TopBarHeight());
     if (i < TB_ABOUT) {
-        const int left = static_cast<int>((width >= 745 * g.dpi ? 212 : 62) * g.dpi);
-        if (left + 6 * w > width) return {};
-        return { left + i * w, 0, left + (i + 1) * w, bottom };
+        if (i != TB_MENU && kTopButtonCount * w > width) return {};
+        return { i * w, 0, (i + 1) * w, bottom };
     }
     const int right = width - (kTopButtonCount - 1 - i) * w;
     return { right - w, 0, right, bottom };
@@ -1719,17 +1727,19 @@ static void DrawTopBar() {
     const float line = std::max(1.0f, std::round(u));
     FillBox(D2D1::RectF(0, 0, w, h), D2D1::ColorF(theme::kPanel));
     FillBox(D2D1::RectF(0, h - line, w, h), D2D1::ColorF(theme::kGold));
-    const RECT first = TopButtonRect(TB_FILE);
-    const float left = static_cast<float>(first.right ? first.left : TopButtonRect(TB_ABOUT).left);
-    DrawLabel(left > 210 * u ? L"비틀뷰 (BeetleView)  v" BEETLEVIEW_VERSION_WSTRING : L"v" BEETLEVIEW_VERSION_WSTRING, g.fontUi.Get(),
-        D2D1::RectF(12 * u, (h - line - 19 * u) / 2, left, h), D2D1::ColorF(theme::kFern));
-    static const wchar_t* glyphs[] = { L"\xE8A5", L"\xE722", L"\xE714", L"\xE946", L"\xE897", L"\xE700" };
-    static const wchar_t* names[] = { L"파일", L"캡처", L"녹화", L"정보", L"도움말", L"메뉴" };
+    // Name and version between the buttons, as far as they fit
+    const float left = std::max(TopButtonRect(TB_MENU).right, TopButtonRect(TB_RECORD).right) + 12 * u;
+    const float right = static_cast<float>(TopButtonRect(TB_ABOUT).left), room = right - left;
+    if (room >= 60 * u)
+        DrawLabel(room >= 200 * u ? L"비틀뷰 (BeetleView)  v" BEETLEVIEW_VERSION_WSTRING : L"v" BEETLEVIEW_VERSION_WSTRING, g.fontUi.Get(),
+            D2D1::RectF(left, (h - line - 19 * u) / 2, right, h), D2D1::ColorF(theme::kFern));
+    static const wchar_t* glyphs[] = { L"\xE700", L"\xE8A5", L"\xE722", L"\xE714", L"\xE946", L"\xE897" };
+    static const wchar_t* names[] = { L"메뉴", L"파일", L"캡처", L"녹화", L"정보", L"도움말" };
     for (int i = 0; i < kTopButtonCount; ++i) {
         const RECT b = TopButtonRect(i);
         if (b.right <= b.left) continue;
         const D2D1_RECT_F r = D2D1::RectF(b.left + 2 * u, 3 * u, b.right - 2 * u, h - 4 * u);
-        const bool active = i == TB_HELP && g.showHelp;
+        const bool active = i == TB_HELP && (g.showHelp || g.kind == MediaKind::None);  // the start screen is the help
         if (active || i == g.hotTop) {
             g.brush->SetColor(D2D1::ColorF(active ? theme::kFern : theme::kButton));
             g.rt->FillRoundedRectangle(D2D1::RoundedRect(r, 4 * u, 4 * u), g.brush.Get());
