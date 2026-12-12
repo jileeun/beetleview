@@ -1916,6 +1916,8 @@ static void HandleCaptureResult(capture::Image& img) {
     ShowToast(msg);
 }
 
+static void BeginRecording(const RECT& area, bool gif, bool restore);
+
 static void DoCapture(capture::Mode mode, bool repeat) {
     if (g.capturing) return;
     if (repeat && !g.lastCap.valid) {
@@ -1951,8 +1953,16 @@ static void DoCapture(capture::Mode mode, bool repeat) {
         g.capturing = false;  // window closed / app quitting while waiting
         return;
     }
+    opt.chooseAction = true;  // regions only: adjust, then image / video / GIF
+    opt.allowRecording = !recorder::Active();
     capture::Image img;
-    bool ok = repeat ? capture::Repeat(g.lastCap, opt, img) : capture::Run(mode, opt, img, g.lastCap);
+    capture::Choice choice;
+    bool ok = repeat ? capture::Repeat(g.lastCap, opt, img) : capture::Run(mode, opt, img, g.lastCap, &choice);
+    if (ok && choice.action != capture::Action::Image) {
+        g.capturing = false;
+        BeginRecording(choice.area, choice.action == capture::Action::Gif, hide);
+        return;
+    }
 
     const bool recording = recorder::Active();  // keep the window out of an ongoing recording
     // While recording, only undo our own hiding; don't pop a hidden window into the recording.
@@ -1988,24 +1998,28 @@ static void StartRecording(capture::Mode mode) {
     RECT area{};
     const bool picked = capture::SelectArea(mode, opt, area);
     g.capturing = false;
-    auto fail = [&](const std::wstring& msg) {
-        if (hide) RestoreAfterRecording();
-        if (!msg.empty()) ShowToast(msg);
-    };
-    if (!picked) return fail(L"");
+    if (picked) BeginRecording(area, g.set.recGif, hide);
+    else if (hide) RestoreAfterRecording();
+}
 
+// Starts the countdown and recording of `area`. If that fails, shows the window again when `restore` is set.
+static void BeginRecording(const RECT& area, bool gif, bool restore) {
+    auto fail = [&](const std::wstring& msg) {
+        if (restore) RestoreAfterRecording();
+        ShowToast(msg);
+    };
     recorder::Options ro;
-    ro.format = g.set.recGif ? recorder::Format::Gif : recorder::Format::Mp4;
-    ro.fps = g.set.recGif ? g.set.recFpsGif : g.set.recFpsMp4;
+    ro.format = gif ? recorder::Format::Gif : recorder::Format::Mp4;
+    ro.fps = gif ? g.set.recFpsGif : g.set.recFpsMp4;
     ro.cursor = g.set.recCursor;
     ro.clicks = g.set.recClicks;
     ro.countdown = g.set.recCountdown;
     const int w = area.right - area.left, h = area.bottom - area.top;
     if (w < 16 || h < 16) return fail(L"녹화 영역이 너무 작습니다 (최소 16 × 16).");
-    if (!g.set.recGif && !recorder::Mp4SizeOk(w, h))
+    if (!gif && !recorder::Mp4SizeOk(w, h))
         return fail(L"MP4는 한 변 4096 이하, 전체 4096 × 2304 픽셀 이하만 녹화할 수 있습니다. 영역을 줄이거나 GIF로 바꾸세요.");
 
-    std::wstring path = NewTimestampPath(g.set.recordFolder, g.set.recGif ? L".gif" : L".mp4");
+    std::wstring path = NewTimestampPath(g.set.recordFolder, gif ? L".gif" : L".mp4");
     if (!recorder::Begin(area, ro, path, g.hwnd, WM_APP_REC_DONE)) return fail(L"녹화를 시작하지 못했습니다.");
 }
 
