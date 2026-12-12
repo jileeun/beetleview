@@ -230,6 +230,7 @@ struct App {
     ComPtr<IMFMediaEngine> engine;
     LONG_PTR engineGen = 0;
     bool videoReady = false;
+    double resumeAt = -1;            // where to continue once the video is loaded (< 0: from the start)
     DWORD vidW = 0, vidH = 0;
     bool seeking = false;
     bool muted = false;
@@ -269,7 +270,9 @@ struct App {
         bool wasVisible = false;
         std::vector<std::wstring> files;  // what the viewer was showing
         int fileIndex = -1;
-        bool reload = false;
+        bool fullscreen = false, paused = false;
+        double videoPos = 0;
+        int gifFrame = 0;
     } inplace;
     std::vector<std::wstring> ownCaptures;  // files written by captures in this session
 
@@ -832,6 +835,7 @@ static void CloseMedia() {
     }
     ShowWindow(g.videoWnd, SW_HIDE);
     g.videoReady = false;
+    g.resumeAt = -1;
     g.vidW = g.vidH = 0;
     g.seeking = false;
 
@@ -2648,6 +2652,7 @@ static bool ResolveUnsaved() {
             }
             std::wstring other;
             if (!SaveWithDialog(bmp.Get(), other)) return false;  // still not saved: keep it
+            if (g.unsaved) BuildFileList(other);  // a normal file from now on
         }
     }
     g.unsaved = false;
@@ -2681,11 +2686,14 @@ static void HandleCaptureResult(capture::Image& img) {
         // of the recording) and report it when the recording ends.
         ComPtr<IWICBitmap> rb;
         std::wstring path = NewCapturePath();
-        bool saved = SUCCEEDED(g.wic->CreateBitmapFromMemory(img.width, img.height, GUID_WICPixelFormat32bppPBGRA,
-                         img.width * 4, static_cast<UINT>(img.pixels.size() * 4),
-                         reinterpret_cast<BYTE*>(img.pixels.data()), &rb)) &&
-                     SUCCEEDED(SaveImageFile(rb.Get(), path));
-        if (saved && g.set.copyClipboard) CopyImageToClipboard(rb.Get());
+        const bool made = SUCCEEDED(g.wic->CreateBitmapFromMemory(img.width, img.height, GUID_WICPixelFormat32bppPBGRA,
+            img.width * 4, static_cast<UINT>(img.pixels.size() * 4), reinterpret_cast<BYTE*>(img.pixels.data()), &rb));
+        bool saved = made && SUCCEEDED(SaveImageFile(rb.Get(), path));
+        if (made && !saved) {  // the folder used last may be gone (USB stick, network)
+            path = NewTimestampPath(DefaultCaptureFolder(), L".png");
+            saved = SUCCEEDED(SaveImageFile(rb.Get(), path));
+        }
+        if (made && g.set.copyClipboard) CopyImageToClipboard(rb.Get());
         g.recNotes += saved ? L"\n녹화 중 캡처 저장: " + path : L"\n녹화 중 캡처를 저장하지 못했습니다: " + path;
         return;
     }
@@ -2739,7 +2747,10 @@ static bool InPlaceBegin(capture::Image& img, capture::Choice& choice, bool wasV
             static_cast<UINT>(img.pixels.size() * 4), reinterpret_cast<BYTE*>(img.pixels.data()), &bmp)))
         return false;
     if (g.unsaved || EditsUnsaved()) {
-        DestroyWindow(choice.overlay);  // it would cover the question
+        ShowWindow(g.hwnd, IsIconic(g.hwnd) ? SW_RESTORE : SW_SHOW);  // the question is about the capture in it
+        SetForegroundWindow(g.hwnd);
+        UpdateWindow(g.hwnd);
+        DestroyWindow(choice.overlay);
         choice.overlay = nullptr;
         g.pendingCapture = bmp;
         const bool replace = ResolveUnsaved();
@@ -2749,8 +2760,10 @@ static bool InPlaceBegin(capture::Image& img, capture::Choice& choice, bool wasV
     App::InPlace& ip = g.inplace;
     ip.files = g.files;
     ip.fileIndex = g.fileIndex;
-    // A hidden window must not start playing again.
-    ip.reload = g.fileIndex >= 0 && (g.kind == MediaKind::Image || (wasVisible && !IsIconic(g.hwnd)));
+    ip.fullscreen = g.fullscreen;
+    ip.paused = g.kind == MediaKind::Gif ? g.gifPaused : g.engine && (g.engine->IsPaused() || g.engine->IsEnded());
+    ip.videoPos = g.engine ? g.engine->GetCurrentTime() : 0;
+    ip.gifFrame = g.gifIndex;
     ip.wasVisible = wasVisible;
     ip.backdrop = std::move(choice.backdrop);
 
@@ -2799,6 +2812,7 @@ static bool InPlaceBegin(capture::Image& img, capture::Choice& choice, bool wasV
 
 // Turns the window back into the viewer, as it was before. `saved`: the capture's new file, if any.
 static void InPlaceEnd(const std::wstring& saved) {
+    if (!g.inplace.on) return;
     App::InPlace ip = std::move(g.inplace);
     CloakWindow(TRUE);
     CloseMedia();
@@ -2810,6 +2824,7 @@ static void InPlaceEnd(const std::wstring& saved) {
     SetWindowLongW(g.hwnd, GWL_STYLE, (style & ~WS_POPUP) | WS_OVERLAPPEDWINDOW);
     SetWindowPos(g.hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED);
     SetWindowPlacement(g.hwnd, &ip.placement);
+    if (ip.fullscreen && ip.wasVisible && !IsIconic(g.hwnd)) ToggleFullscreen();
     if (!ip.wasVisible) ShowWindow(g.hwnd, SW_HIDE);
     g.inplace = App::InPlace{};  // only now: until here WM_DPICHANGED must not resize the window
     UpdateDpi(GetDpiForWindow(g.hwnd));
@@ -2818,10 +2833,19 @@ static void InPlaceEnd(const std::wstring& saved) {
     if (!saved.empty() && shown) {
         BuildFileList(saved);
         LoadCurrent();
-    } else if (ip.reload) {
+    } else if (ip.fileIndex >= 0) {
         g.files = std::move(ip.files);
         g.fileIndex = ip.fileIndex;
         LoadCurrent();
+        if (g.kind == MediaKind::Video && g.engine) {  // continue where it was (loads asynchronously)
+            g.resumeAt = ip.videoPos;
+            if (ip.paused) g.engine->SetAutoPlay(FALSE);
+        } else if (g.kind == MediaKind::Gif) {
+            GifGoto(ip.gifFrame);
+            g.gifShownAt = GetTickCount64();
+            if (ip.paused) TogglePlay();
+            else GifScheduleNext();
+        }
     }
     UpdateTitle();
     Invalidate();
@@ -3685,6 +3709,8 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         case MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA:
             g.videoReady = true;
             g.engine->GetNativeVideoSize(&g.vidW, &g.vidH);
+            if (g.resumeAt >= 0) g.engine->SetCurrentTime(g.resumeAt);
+            g.resumeAt = -1;
             LayoutVideo();
             Invalidate();
             break;
@@ -3706,7 +3732,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         return 0;
     case WM_SYSCOMMAND:
         if ((wParam & 0xFFF0) == SC_CLOSE && g.inplace.on) {
-            InPlaceCancel();
+            if (g.modal == 0) InPlaceCancel();  // else: answer the open dialog first
             return 0;
         }
         // The user's close button / Alt+F4 hides to the tray to keep the capture hotkeys. A plain WM_CLOSE
