@@ -21,6 +21,8 @@ constexpr uint32_t kTrack = 0xD9CAB0;     // empty part of a progress bar
 constexpr uint32_t kCheck1 = 0xCABDAA;   // checkerboard behind transparent images: white and dark both show up
 constexpr uint32_t kCheck2 = 0xB9AB97;
 constexpr uint32_t kError = 0xB3402F;
+constexpr uint32_t kUnsaved = 0xE0352B;  // marks on tabs: red = not saved, blue = saved
+constexpr uint32_t kSaved = 0x2B6FE0;
 
 constexpr COLORREF Gdi(uint32_t c) { return RGB((c >> 16) & 255, (c >> 8) & 255, c & 255); }
 

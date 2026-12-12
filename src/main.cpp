@@ -115,6 +115,7 @@ enum : UINT {
     ID_RANGE, ID_RANGE_START, ID_RANGE_END, ID_SAVE_RANGE,
     ID_REC_SOUND, ID_REC_MIC, ID_REC_LIMIT_OFF, ID_REC_LIMIT_ASK,
     ID_PRTSC_SETTINGS,
+    ID_SAVE_ALL, ID_CLOSE_TAB, ID_CLOSE_SAVED, ID_OPT_ONSCREEN,
     ID_DELAY_BASE = 200,   // + index into kDelays
     ID_FIXED_BASE = 220,   // + index into kFixedSizes
     ID_FPS_BASE = 240,     // + index into kFps
@@ -148,6 +149,7 @@ struct Settings {
     // Tray
     bool trayOnClose = true;         // the close button hides to the tray instead of quitting
     bool editAfterCapture = true;    // open the editing tools on a new capture
+    bool editOnScreen = false;       // ... for a region: on the screen instead of in the window
     int editColor = 0;               // index into kEditColors
     int editSize = 1;                // 0..2
     bool trayHintShown = false;      // "still running in the tray" balloon was shown once
@@ -195,6 +197,31 @@ private:
 // ---------------------------------------------------------------------------
 enum class EditDrag { None, Draw, Move, Grip, Crop };
 
+// A tab: a capture, or what was opened from disk (at most one tab, which browses the folder).
+// The one on screen lives in App; of its entry in App::tabs only `capture` and `name` are up to date.
+struct Page {
+    bool capture = false;
+    std::wstring name;               // of a capture: when it was taken
+    std::vector<std::wstring> files; // a capture: its file once it is saved
+    int fileIndex = -1;
+    MediaKind kind = MediaKind::None;
+    bool edit = false;
+    // Image
+    ComPtr<IWICBitmap> image, original;
+    POINT origin{};
+    annotate::Doc doc;
+    unsigned fileRev = 0, turnRev = 0;
+    int imageTurns = 0;
+    bool unsaved = false;            // a capture without a file
+    bool fit = true;
+    float scale = 1, offX = 0, offY = 0;
+    // GIF / video: loaded again when the tab is shown
+    int turns = 0;
+    bool rangeOn = false, paused = false;
+    double rangeA = 0, rangeB = 0, videoPos = 0;
+    int gifFrame = 0;
+};
+
 struct App {
     HWND hwnd = nullptr;
     HWND videoWnd = nullptr;
@@ -206,7 +233,14 @@ struct App {
     ComPtr<ID2D1HwndRenderTarget> rt;
     ComPtr<ID2D1DeviceContext> dc;
     ComPtr<ID2D1SolidColorBrush> brush;
-    ComPtr<IDWriteTextFormat> fontUi, fontUiCenter, fontCenter, fontTitle, fontBar, fontIcon;
+    ComPtr<IDWriteTextFormat> fontUi, fontUiCenter, fontCenter, fontTitle, fontBar, fontIcon, fontSmall, fontTab, fontIconSmall;
+
+    // Tabs
+    std::vector<Page> tabs;
+    int tab = -1;                    // the one on screen; -1 = start screen, or a capture being edited on the screen
+    int tabFirst = 0;                // first one shown when there are too many for the window
+    int hotTab = -1;                 // under the mouse
+    bool hotTabClose = false;        // ... on its close button
 
     // Folder navigation
     std::vector<std::wstring> files;
@@ -327,21 +361,15 @@ struct App {
         ComPtr<ID2D1Bitmap> bitmap;
         WINDOWPLACEMENT placement{ sizeof(WINDOWPLACEMENT) };  // of the viewer, to go back to
         bool wasVisible = false;
-        std::vector<std::wstring> files;  // what the viewer was showing
-        int fileIndex = -1;
-        int turns = 0;
-        bool rangeOn = false;
-        double rangeA = 0, rangeB = 0;
-        bool fullscreen = false, paused = false;
-        double videoPos = 0;
-        int gifFrame = 0;
+        int tab = -1;                     // what the viewer was showing
+        bool fullscreen = false;
+        std::wstring name;                // of the capture
     } inplace;
     std::vector<std::wstring> ownCaptures;  // files written by captures in this session
 
     // Capture
     Settings set;
     bool capturing = false;
-    ComPtr<IWICBitmap> pendingCapture;  // new capture waiting for the "save the previous one?" answer
     bool unsaved = false;            // showing a capture that has not been saved to a file
     int modal = 0;                   // >0 while a dialog / menu / message box is open
     std::wstring pendingOpen;        // file forwarded by a second instance
@@ -462,6 +490,15 @@ static void InPlaceCopy();
 static void InPlaceCancel();
 static void DragOut();
 static bool EditsUnsaved();
+static float TabBarHeight();
+static bool CaptureTab();
+static void StepTab(int delta);
+static void ActivateTab(int i);
+static void StashActive();
+static int ViewerTab();
+static void ApplySaved(const std::wstring& path);
+static void FileWritten(const std::wstring& path, int writer);
+static std::wstring CaptureName();
 
 static RECT ClientRect() {
     RECT rc{};
@@ -491,7 +528,7 @@ static void UpdateTitle() {
     if (g.fileIndex >= 0 && g.fileIndex < static_cast<int>(g.files.size())) {
         t = fs::path(g.files[g.fileIndex]).filename().wstring();
         if (EditsUnsaved()) t += L" *";
-        t += L"  (" + std::to_wstring(g.fileIndex + 1) + L"/" + std::to_wstring(g.files.size()) + L")";
+        if (!CaptureTab()) t += L"  (" + std::to_wstring(g.fileIndex + 1) + L"/" + std::to_wstring(g.files.size()) + L")";
         if ((g.kind == MediaKind::Image || g.kind == MediaKind::Gif) && g.imgW) {
             t += L"  " + std::to_wstring(g.imgW) + L"x" + std::to_wstring(g.imgH);
             t += L"  " + std::to_wstring(static_cast<int>(std::lround(g.scale * 100))) + L"%";
@@ -1230,13 +1267,29 @@ static void BuildFileList(const std::wstring& input) {
 
 static bool ResolveUnsaved();
 
+// Opens a file in the tab for files; captures keep theirs.
 static void OpenPath(const std::wstring& path) {
-    if (!ResolveUnsaved()) return;
+    const int viewer = ViewerTab();
+    if (viewer < 0) {
+        StashActive();
+        g.tabs.emplace_back();
+        g.tab = static_cast<int>(g.tabs.size()) - 1;
+    } else {
+        if (viewer != g.tab && g.tabs[viewer].image && g.tabs[viewer].doc.Dirty()) ActivateTab(viewer);  // to ask about its edits
+        if (viewer == g.tab) {
+            if (!ResolveUnsaved()) return;
+        } else {
+            StashActive();
+            g.tab = viewer;
+        }
+    }
+    ActivateTab(g.tab);  // only scrolls to it
     BuildFileList(path);
     LoadCurrent();
 }
 
 static void Navigate(int delta) {
+    if (CaptureTab()) return StepTab(delta);
     int n = static_cast<int>(g.files.size());
     if (n == 0 || !ResolveUnsaved()) return;
     g.fileIndex = ((g.fileIndex + delta) % n + n) % n;
@@ -1244,6 +1297,7 @@ static void Navigate(int delta) {
 }
 
 static void NavigateTo(int index) {
+    if (CaptureTab()) return ActivateTab(index ? static_cast<int>(g.tabs.size()) - 1 : 0);
     if (g.files.empty() || !ResolveUnsaved()) return;
     g.fileIndex = std::clamp(index, 0, static_cast<int>(g.files.size()) - 1);
     LoadCurrent();
@@ -1299,6 +1353,7 @@ static void ToggleFullscreen() {
 // ---------------------------------------------------------------------------
 static HRESULT CreateFonts() {
     g.fontUi.Reset(); g.fontUiCenter.Reset(); g.fontCenter.Reset(); g.fontTitle.Reset(); g.fontBar.Reset(); g.fontIcon.Reset();
+    g.fontSmall.Reset(); g.fontTab.Reset(); g.fontIconSmall.Reset();
     const wchar_t* face = L"Malgun Gothic";
     HR(g.dwrite->CreateTextFormat(face, nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
         DWRITE_FONT_STRETCH_NORMAL, 14.0f * g.dpi, L"ko-kr", &g.fontUi));
@@ -1321,6 +1376,24 @@ static HRESULT CreateFonts() {
         DWRITE_FONT_STRETCH_NORMAL, 16.0f * g.dpi, L"ko-kr", &g.fontIcon));
     g.fontIcon->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
     g.fontIcon->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    HR(g.dwrite->CreateTextFormat(L"Segoe MDL2 Assets", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_FONT_STRETCH_NORMAL, 10.0f * g.dpi, L"ko-kr", &g.fontIconSmall));
+    g.fontIconSmall->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+    g.fontIconSmall->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    HR(g.dwrite->CreateTextFormat(face, nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_FONT_STRETCH_NORMAL, 10.5f * g.dpi, L"ko-kr", &g.fontSmall));
+    g.fontSmall->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+    g.fontSmall->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    g.fontSmall->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    HR(g.dwrite->CreateTextFormat(face, nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_FONT_STRETCH_NORMAL, 12.5f * g.dpi, L"ko-kr", &g.fontTab));
+    g.fontTab->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    g.fontTab->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    ComPtr<IDWriteInlineObject> dots;
+    if (SUCCEEDED(g.dwrite->CreateEllipsisTrimmingSign(g.fontTab.Get(), &dots))) {
+        const DWRITE_TRIMMING trim{ DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 };
+        g.fontTab->SetTrimming(&trim, dots.Get());
+    }
     return S_OK;
 }
 
@@ -1392,6 +1465,7 @@ static const wchar_t* kHelpText =
     L"창을 닫아도 트레이에 남아 캡처 단축키 동작  ·  종료  트레이 아이콘 우클릭 → 종료\n"
     L"이미지 편집  E  (도형 · 화살표 · 형광펜 · 글씨 · 번호 · 모자이크 · 자르기)\n"
     L"밖으로 사본 보내기  이미지를 끌어다 놓기 (편집 중에는 도구 막대의 공유 버튼을 끌기)\n"
+    L"탭 이동  Tab · Shift+Tab · 캡처에서는 ← / →  ·  탭 닫기  Ctrl+W  (빨간 네모: 저장 안 됨 · 파란 네모: 저장됨)\n"
     L"클립보드 복사  Ctrl+C  ·  저장  Ctrl+S  ·  처음 화면  Ctrl+N  ·  메뉴  우클릭\n"
     L"도움말  F1";
 
@@ -1610,11 +1684,18 @@ static void DrawWelcome() {
 }
 
 // --- The bar at the top ---
-enum : int { TB_ABOUT, TB_HELP, TB_MENU, kTopButtonCount };
+enum : int { TB_FILE, TB_CAPTURE, TB_RECORD, TB_ABOUT, TB_HELP, TB_MENU, kTopButtonCount };
 
+// Menus on the left (if there is room; the menu button has everything), the rest on the right.
 static RECT TopButtonRect(int i) {
-    const int w = static_cast<int>(88 * g.dpi), right = ClientRect().right - (kTopButtonCount - 1 - i) * w;
-    return { right - w, 0, right, static_cast<LONG>(TopBarHeight()) };
+    const int w = static_cast<int>(88 * g.dpi), width = ClientRect().right, bottom = static_cast<int>(TopBarHeight());
+    if (i < TB_ABOUT) {
+        const int left = static_cast<int>((width >= 745 * g.dpi ? 212 : 62) * g.dpi);
+        if (left + 6 * w > width) return {};
+        return { left + i * w, 0, left + (i + 1) * w, bottom };
+    }
+    const int right = width - (kTopButtonCount - 1 - i) * w;
+    return { right - w, 0, right, bottom };
 }
 
 static bool InTopBar(int y) { return y >= 0 && y < TopBarHeight(); }
@@ -1634,13 +1715,15 @@ static void DrawTopBar() {
     const float line = std::max(1.0f, std::round(u));
     FillBox(D2D1::RectF(0, 0, w, h), D2D1::ColorF(theme::kPanel));
     FillBox(D2D1::RectF(0, h - line, w, h), D2D1::ColorF(theme::kGold));
-    const float left = static_cast<float>(TopButtonRect(0).left);
+    const RECT first = TopButtonRect(TB_FILE);
+    const float left = static_cast<float>(first.right ? first.left : TopButtonRect(TB_ABOUT).left);
     DrawLabel(left > 210 * u ? L"비틀뷰 (BeetleView)  v" BEETLEVIEW_VERSION_WSTRING : L"v" BEETLEVIEW_VERSION_WSTRING, g.fontUi.Get(),
         D2D1::RectF(12 * u, (h - line - 19 * u) / 2, left, h), D2D1::ColorF(theme::kFern));
-    static const wchar_t* glyphs[] = { L"\xE946", L"\xE897", L"\xE700" };
-    static const wchar_t* names[] = { L"정보", L"도움말", L"메뉴" };
+    static const wchar_t* glyphs[] = { L"\xE8A5", L"\xE722", L"\xE714", L"\xE946", L"\xE897", L"\xE700" };
+    static const wchar_t* names[] = { L"파일", L"캡처", L"녹화", L"정보", L"도움말", L"메뉴" };
     for (int i = 0; i < kTopButtonCount; ++i) {
         const RECT b = TopButtonRect(i);
+        if (b.right <= b.left) continue;
         const D2D1_RECT_F r = D2D1::RectF(b.left + 2 * u, 3 * u, b.right - 2 * u, h - 4 * u);
         const bool active = i == TB_HELP && g.showHelp;
         if (active || i == g.hotTop) {
@@ -1662,7 +1745,7 @@ static void ShowHelp(bool on) {
 static void DrawHelpOverlay() {
     RECT rc = ClientRect();
     float w = static_cast<float>(rc.right), h = static_cast<float>(rc.bottom);
-    float pw = std::min(w - 20 * g.dpi, 640 * g.dpi), ph = std::min(h - 20 * g.dpi, 400 * g.dpi);
+    float pw = std::min(w - 20 * g.dpi, 640 * g.dpi), ph = std::min(h - 20 * g.dpi, 425 * g.dpi);
     D2D1_RECT_F r = D2D1::RectF((w - pw) / 2, (h - ph) / 2, (w + pw) / 2, (h + ph) / 2);
     FillNotice(r, 10 * g.dpi);
     DrawLabel(std::wstring(L"비틀뷰 (BeetleView)  v" BEETLEVIEW_VERSION_WSTRING L"\n\n") + kHelpText, g.fontCenter.Get(), r,
@@ -1745,6 +1828,7 @@ static void LoadSettings() {
     s.recLimit = std::clamp(static_cast<int>(RegReadDword(L"RecordTimer", 0)), 0, duration::kMax);
     s.trayOnClose = RegReadDword(L"TrayOnClose", 1) != 0;
     s.editAfterCapture = RegReadDword(L"EditAfterCapture", 1) != 0;
+    s.editOnScreen = RegReadDword(L"EditOnScreen", 0) != 0;
     s.editColor = std::clamp(static_cast<int>(RegReadDword(L"EditColor", 0)), 0, 5);
     s.editSize = std::clamp(static_cast<int>(RegReadDword(L"EditSize", 1)), 0, 2);
     s.trayHintShown = RegReadDword(L"TrayHintShown", 0) != 0;
@@ -1775,6 +1859,7 @@ static void SaveSettings() {
     RegWriteDword(L"TrayOnClose", s.trayOnClose);
     RegWriteDword(L"TrayHintShown", s.trayHintShown);
     RegWriteDword(L"EditAfterCapture", s.editAfterCapture);
+    RegWriteDword(L"EditOnScreen", s.editOnScreen);
     RegWriteDword(L"EditColor", static_cast<DWORD>(s.editColor));
     RegWriteDword(L"EditSize", static_cast<DWORD>(s.editSize));
 }
@@ -2413,14 +2498,16 @@ static std::wstring TimestampName() {
 }
 
 // New file path in `dir`, e.g. "2026-12-11 23 05 03.png" (" (2)" appended if taken).
-static std::wstring NewTimestampPath(const std::wstring& dir, const wchar_t* ext) {
+static std::wstring NewPathNamed(const std::wstring& dir, const std::wstring& base, const wchar_t* ext) {
     SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
-    std::wstring base = TimestampName();
-    std::wstring p = dir + L"\\" + base + ext;
+    const fs::path folder(dir);  // "D:\\" must not become "D:\\\\name": the shell doesn't find that
+    std::wstring p = (folder / (base + ext)).wstring();
     for (int i = 2; GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES; ++i)
-        p = dir + L"\\" + base + L" (" + std::to_wstring(i) + L")" + ext;
+        p = (folder / (base + L" (" + std::to_wstring(i) + L")" + ext)).wstring();
     return p;
 }
+
+static std::wstring NewTimestampPath(const std::wstring& dir, const wchar_t* ext) { return NewPathNamed(dir, TimestampName(), ext); }
 
 static std::wstring NewCapturePath() { return NewTimestampPath(g.set.saveFolder, L".png"); }
 
@@ -2434,7 +2521,7 @@ static bool SaveWithDialog(IWICBitmapSource* src, std::wstring& savedPath) {
     dlg->SetTitle(g.unsaved ? L"BeetleView - 캡처를 저장할 폴더와 이름" : L"BeetleView - 다른 이름으로 저장");
     std::wstring name, folder;
     if (g.unsaved || g.fileIndex < 0) {
-        name = TimestampName();
+        name = CaptureName();
         folder = g.set.saveFolder;
     } else {
         fs::path p(g.files[g.fileIndex]);
@@ -2589,14 +2676,12 @@ static void SaveAsDialog() {
     if (!SaveWithDialog(src.Get(), path)) return;
     g.doc.MarkSaved();  // the next turn is a step of its own
     g.turnRev = 0;
-    if (g.unsaved) {
-        g.unsaved = false;  // it is on disk now: a normal file, whose annotations can still be changed
-        BuildFileList(path);
-        g.ownCaptures.push_back(g.files[g.fileIndex]);
-        g.fileRev = g.doc.Rev();
+    if (CaptureTab()) {
+        ApplySaved(path);  // its annotations can still be changed
     } else if (g.fileIndex >= 0 && _wcsicmp(path.c_str(), g.files[g.fileIndex].c_str()) == 0) {
         g.fileRev = g.doc.Rev();
     }
+    FileWritten(path, g.tab);
     UpdateTitle();
     ShowToast(L"저장했습니다: " + path);
 }
@@ -2819,6 +2904,12 @@ struct EditButton {
     RECT r;
 };
 
+// In the window the buttons have names below them, unless it is too small for that.
+static bool NamedButtons() {
+    const RECT rc = ClientRect();
+    return !g.inplace.on && rc.right >= 560 * g.dpi && rc.bottom >= 460 * g.dpi;
+}
+
 // Lays the buttons out left to right, wrapping when narrow: at the top of the window or, when editing on the
 // screen, next to the capture. Returns the area of the bar.
 static RECT LayoutEditBar(std::vector<EditButton>* out) {
@@ -2830,24 +2921,40 @@ static RECT LayoutEditBar(std::vector<EditButton>* out) {
         { EB_UNDO, EB_REDO, EB_DELETE, -1 },
         { EB_DRAG, EB_COPY, EB_SAVE, EB_CLOSE, -1 },
     };
-    const int pad = static_cast<int>(6 * g.dpi), cell = static_cast<int>(34 * g.dpi), gap = static_cast<int>(12 * g.dpi);
+    const bool named = NamedButtons();
+    const auto px = [](float v) { return static_cast<int>(v * g.dpi); };
+    const int pad = px(named ? 5.0f : 6.0f), gap = px(named ? 9.0f : 12.0f), rowH = px(named ? 48.0f : 34.0f), swatch = px(24);
     const RECT m = g.inplace.mon;
     const int width = g.inplace.on ? m.right - m.left : ClientRect().right;
-    int x = pad, y = pad + static_cast<int>(TopBarHeight()), right = 0;
+    int x = pad, y = pad + static_cast<int>(TopBarHeight() + TabBarHeight()), right = 0;
     for (const auto& grp : groups) {
         if (grp[0] == EB_TURN_LEFT && g.inplace.on) continue;
         if (x > pad) x += gap;
+        if (named && grp[0] == EB_COLOR) {  // two rows of three
+            if (x + 3 * swatch > width - pad) {
+                x = pad;
+                y += rowH;
+            }
+            if (out)
+                for (int i = 0; i < 6; ++i) {
+                    const int l = x + i % 3 * swatch, t = y + i / 3 * swatch;
+                    out->push_back({ grp[i], { l, t, l + swatch, t + swatch } });
+                }
+            x += 3 * swatch;
+            continue;
+        }
+        const int cell = px(!named ? 34.0f : grp[0] == EB_SIZE ? 36.0f : 42.0f);
         for (const int* id = grp; *id >= 0; ++id) {
             if (x + cell > width - pad && x > pad) {
                 x = pad;
-                y += cell;
+                y += rowH;
             }
-            if (out) out->push_back({ *id, { x, y, x + cell, y + cell } });
+            if (out) out->push_back({ *id, { x, y, x + cell, y + rowH } });
             x += cell;
             right = std::max(right, x);
         }
     }
-    RECT bar{ 0, 0, width, y + cell + pad };
+    RECT bar{ 0, 0, width, y + rowH + pad };
     if (g.inplace.on) {  // below the capture, or above it, or inside its bottom edge when neither fits
         bar.right = right + pad;
         const RECT& a = g.inplace.area;
@@ -2863,7 +2970,9 @@ static RECT LayoutEditBar(std::vector<EditButton>* out) {
     return bar;
 }
 
-static float TopInset() { return g.edit && !g.inplace.on ? static_cast<float>(LayoutEditBar(nullptr).bottom) : TopBarHeight(); }
+static float TopInset() {
+    return g.edit && !g.inplace.on ? static_cast<float>(LayoutEditBar(nullptr).bottom) : TopBarHeight() + TabBarHeight();
+}
 
 static bool InEditBar(int x, int y) {
     const RECT bar = LayoutEditBar(nullptr);
@@ -2915,10 +3024,10 @@ static void EditChanged() {
 static bool ValidSelection() { return g.selItem >= 0 && g.selItem < static_cast<int>(g.doc.Items().size()); }
 
 // The image with its annotations.
-static HRESULT RenderEdited(ComPtr<IWICBitmap>& out) {
+static HRESULT RenderEdited(IWICBitmap* image, const annotate::Doc& doc, annotate::Pixels& pixels, ComPtr<IWICBitmap>& out) {
     ComPtr<IWICFormatConverter> conv;
     HR(g.wic->CreateFormatConverter(&conv));
-    HR(conv->Initialize(g.image.Get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom));
+    HR(conv->Initialize(image, GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom));
     ComPtr<IWICBitmap> bmp;
     HR(g.wic->CreateBitmapFromSource(conv.Get(), WICBitmapCacheOnLoad, &bmp));
     D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_DEFAULT,
@@ -2929,7 +3038,8 @@ static HRESULT RenderEdited(ComPtr<IWICBitmap>& out) {
     HR(rt->CreateSolidColorBrush(D2D1::ColorF(D2D1::ColorF::White), &brush));
     rt->BeginDraw();
     rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-    for (const auto& it : g.doc.Items()) annotate::Draw(EditGfx(), rt.Get(), brush.Get(), it);
+    pixels.SetImage(image);
+    for (const auto& it : doc.Items()) annotate::Draw({ g.d2d.Get(), g.dwrite.Get(), &pixels }, rt.Get(), brush.Get(), it);
     HR(rt->EndDraw());
     out = bmp;
     return S_OK;
@@ -2938,7 +3048,7 @@ static HRESULT RenderEdited(ComPtr<IWICBitmap>& out) {
 // What saving / copying the still image should use.
 static HRESULT ImageToSave(ComPtr<IWICBitmap>& out) {
     if (!g.image) return E_FAIL;
-    if (!g.doc.Empty()) return RenderEdited(out);
+    if (!g.doc.Empty()) return RenderEdited(g.image.Get(), g.doc, g.pixels, out);
     out = g.image;
     return S_OK;
 }
@@ -3361,6 +3471,7 @@ static void SaveEdits() {
     g.doc.MarkSaved();  // the next turn is a step of its own
     g.turnRev = 0;
     g.fileRev = g.doc.Rev();
+    FileWritten(path, g.tab);
     UpdateTitle();
     ShowToast(L"저장했습니다: " + path);
 }
@@ -3730,7 +3841,27 @@ static std::wstring EditButtonName(int id) {
     }
 }
 
+static const wchar_t* EditButtonLabel(int id) {
+    static const wchar_t* tools[] = { L"선택", L"사각형", L"원", L"화살표", L"선", L"펜", L"형광펜", L"글씨", L"번호", L"모자이크", L"자르기" };
+    static const wchar_t* sizes[] = { L"가늘게", L"보통", L"굵게" };
+    if (id >= 0 && id < annotate::kToolCount) return tools[id];
+    if (id >= EB_SIZE && id < EB_SIZE + kEditSizeCount) return sizes[id - EB_SIZE];
+    switch (id) {
+    case EB_TURN_LEFT: return L"왼쪽";
+    case EB_TURN_RIGHT: return L"오른쪽";
+    case EB_UNDO: return L"뒤로";
+    case EB_REDO: return L"앞으로";
+    case EB_DELETE: return L"삭제";
+    case EB_DRAG: return L"내보내기";
+    case EB_COPY: return L"복사";
+    case EB_SAVE: return L"저장";
+    case EB_CLOSE: return L"편집 끝";
+    default: return L"";
+    }
+}
+
 static void DrawEditBar() {
+    const bool named = NamedButtons();
     std::vector<EditButton> buttons;
     const RECT bar = LayoutEditBar(&buttons), view = g.inplace.on ? g.inplace.mon : ClientRect();
     FillBox(D2D1::RectF(static_cast<float>(bar.left), static_cast<float>(bar.top), static_cast<float>(bar.right),
@@ -3745,25 +3876,30 @@ static void DrawEditBar() {
     }
     RECT hot{};
     for (const auto& b : buttons) {
-        const float pad = 2 * g.dpi;
-        const D2D1_RECT_F r = D2D1::RectF(b.r.left + pad, b.r.top + pad, b.r.right - pad, b.r.bottom - pad);
-        const float cx = (r.left + r.right) / 2, cy = (r.top + r.bottom) / 2, u = g.dpi;
+        const float pad = (named ? 1 : 2) * g.dpi, u = g.dpi;
+        const D2D1_RECT_F box = D2D1::RectF(b.r.left + pad, b.r.top + pad, b.r.right - pad, b.r.bottom - pad);
+        D2D1_RECT_F r = box;  // of the icon
+        const wchar_t* label = named ? EditButtonLabel(b.id) : L"";
+        if (*label) r.bottom -= 15 * u;
+        const float cx = (r.left + r.right) / 2, cy = (r.top + r.bottom) / 2;
         const bool tool = b.id < annotate::kToolCount, color = b.id >= EB_COLOR && b.id < EB_COLOR + kEditColorCount;
         const bool size = b.id >= EB_SIZE && b.id < EB_SIZE + kEditSizeCount;
         const bool active = (tool && b.id == static_cast<int>(g.tool)) || (size && b.id - EB_SIZE == g.set.editSize);
         if (active || b.id == g.hotButton) {
             g.brush->SetColor(D2D1::ColorF(active ? theme::kFern : theme::kButton));
-            g.rt->FillRoundedRectangle(D2D1::RoundedRect(r, 4 * u, 4 * u), g.brush.Get());
+            g.rt->FillRoundedRectangle(D2D1::RoundedRect(box, 4 * u, 4 * u), g.brush.Get());
         }
         if (b.id == g.hotButton) hot = b.r;
         const bool enabled = b.id == EB_UNDO ? g.doc.CanUndo() : b.id == EB_REDO ? g.doc.CanRedo() : b.id == EB_DELETE ? ValidSelection() : true;
         const uint32_t ink = active ? theme::kPearl : enabled ? theme::kInk : theme::kDisabled;
+        if (*label) DrawLabel(label, g.fontSmall.Get(), D2D1::RectF(box.left, box.bottom - 17 * u, box.right, box.bottom - 2 * u), D2D1::ColorF(ink));
         if (color) {
             const bool on = b.id - EB_COLOR == g.set.editColor;
+            const float in = named ? 7.5f : 9.0f, ring = named ? 10.0f : 12.0f;
             g.brush->SetColor(D2D1::ColorF(kEditColors[b.id - EB_COLOR]));
-            g.rt->FillEllipse(D2D1::Ellipse({ cx, cy }, 9 * u, 9 * u), g.brush.Get());
+            g.rt->FillEllipse(D2D1::Ellipse({ cx, cy }, in * u, in * u), g.brush.Get());
             g.brush->SetColor(D2D1::ColorF(on ? theme::kFern : theme::kDisabled));
-            g.rt->DrawEllipse(D2D1::Ellipse({ cx, cy }, (on ? 12 : 9) * u, (on ? 12 : 9) * u), g.brush.Get(), (on ? 2 : 1) * u);
+            g.rt->DrawEllipse(D2D1::Ellipse({ cx, cy }, (on ? ring : in) * u, (on ? ring : in) * u), g.brush.Get(), (on ? 2 : 1) * u);
         } else if (size) {
             const float d = (3.0f + 2.5f * (b.id - EB_SIZE)) * u;
             g.brush->SetColor(D2D1::ColorF(ink));
@@ -3850,43 +3986,539 @@ static bool ResolveUnsaved() {
             ShowToast(L"편집한 이미지를 만들지 못했습니다.");
             return false;
         }
+        std::wstring other;
         if (!own || FAILED(SaveImageFile(bmp.Get(), g.files[g.fileIndex]))) {
             if (own) {
                 ModalScope modal;
                 MessageBoxW(g.hwnd, (L"저장하지 못했습니다:\n" + g.files[g.fileIndex] + L"\n\n다른 위치를 선택하세요.").c_str(),
                     kAppName, MB_OK | MB_ICONERROR);
             }
-            std::wstring other;
             if (!SaveWithDialog(bmp.Get(), other)) return false;  // still not saved: keep it
-            if (g.unsaved) BuildFileList(other);  // a normal file from now on
+            if (CaptureTab()) ApplySaved(other);
         }
+        g.doc.MarkSaved();  // the next turn is a step of its own
+        g.turnRev = 0;
+        if (own || CaptureTab()) g.fileRev = g.doc.Rev();
+        if (g.fileIndex >= 0) FileWritten(other.empty() ? g.files[g.fileIndex] : other, g.tab);
     }
-    g.unsaved = false;
-    g.doc.MarkSaved();  // the next turn is a step of its own
-    g.turnRev = 0;
-    return true;
+    return true;  // "no" changes nothing here: the caller drops the image
 }
 
-// The session is ending or an installer closes us: there is no time for questions, so keep an unsaved
-// capture by writing it to the capture folder (or the default one if that fails).
-// Returns false if something could not be saved.
-static bool SaveUnsavedQuietly() {
-    auto save = [](IWICBitmap* bmp) {
-        return SUCCEEDED(SaveImageFile(bmp, NewCapturePath())) ||
-               SUCCEEDED(SaveImageFile(bmp, NewTimestampPath(DefaultCaptureFolder(), L".png")));
-    };
-    EndTextEdit(true);
-    if ((g.unsaved && g.image) || EditsUnsaved()) {  // edits go to a new file, the original stays
-        FinishInput();
-        ComPtr<IWICBitmap> bmp;
-        if (SUCCEEDED(ImageToSave(bmp)) && save(bmp.Get())) {
-            g.unsaved = false;
-            g.doc.MarkSaved();  // the next turn is a step of its own
-            g.turnRev = 0;
+// ---------------------------------------------------------------------------
+// Tabs (see Page)
+// ---------------------------------------------------------------------------
+constexpr size_t kMaxTabs = 30;  // then the oldest saved capture makes room; unsaved ones are never dropped
+
+static bool CaptureTab() { return g.tab >= 0 && g.tabs[g.tab].capture; }
+
+static int ViewerTab() {
+    for (size_t i = 0; i < g.tabs.size(); ++i)
+        if (!g.tabs[i].capture) return static_cast<int>(i);
+    return -1;
+}
+
+// What is on screen, as a page (it stays on screen).
+static Page LivePage() {
+    Page p;
+    if (g.tab >= 0) {
+        p.capture = g.tabs[g.tab].capture;
+        p.name = g.tabs[g.tab].name;
+    }
+    p.files = g.files;
+    p.fileIndex = g.fileIndex;
+    p.kind = g.kind;
+    p.edit = g.edit;
+    p.image = g.image;
+    p.original = g.original;
+    p.origin = g.origin;
+    p.doc = g.doc;
+    p.fileRev = g.fileRev;
+    p.turnRev = g.turnRev;
+    p.imageTurns = g.imageTurns;
+    p.unsaved = g.unsaved;
+    p.fit = g.fit;
+    p.scale = g.scale;
+    p.offX = g.offX;
+    p.offY = g.offY;
+    p.turns = g.turns;
+    p.gifFrame = g.gifIndex;
+    p.paused = g.gifPaused;
+    if (g.engine) {
+        p.paused = g.videoReady ? g.engine->IsPaused() || g.engine->IsEnded() : !g.engine->GetAutoPlay();
+        p.videoPos = g.resumeAt >= 0 ? g.resumeAt : g.engine->GetCurrentTime();
+        p.rangeOn = g.rangeOn;
+        p.rangeA = g.rangeA;
+        p.rangeB = g.rangeB;
+    }
+    return p;
+}
+
+// Puts the page on screen away into its tab; nothing is open afterwards. A marked crop is applied (it can be
+// undone): the parts to be cut off must not get into a file when the tab is saved later.
+static void StashActive() {
+    EditUp(true);
+    FinishInput();
+    if (g.tab >= 0) g.tabs[g.tab] = LivePage();
+    g.tab = -1;
+    CloseMedia();
+    g.files.clear();
+    g.fileIndex = -1;
+}
+
+static void RestorePage(const Page& p) {
+    CloseMedia();
+    g.files = p.files;
+    g.fileIndex = p.fileIndex;
+    if (p.kind == MediaKind::Image && p.image) {
+        g.kind = p.kind;
+        g.image = p.image;
+        g.image->GetSize(&g.imgW, &g.imgH);
+        g.original = p.original;
+        g.origin = p.origin;
+        g.doc = p.doc;
+        g.fileRev = p.fileRev;
+        g.turnRev = p.turnRev;
+        g.imageTurns = p.imageTurns;
+        g.unsaved = p.unsaved;
+        g.edit = p.edit;
+        g.fit = p.fit;
+        g.scale = p.scale;
+        g.offX = p.offX;
+        g.offY = p.offY;
+        if (g.fit) FitView();
+        else KeepInView();
+    } else if (g.fileIndex >= 0) {
+        LoadCurrent();
+        if (g.kind == MediaKind::Video && g.engine) {  // continue where it was (loads asynchronously)
+            g.resumeAt = p.videoPos;
+            if (p.rangeOn) SetRange(p.rangeA, p.rangeB);
+            if (p.paused) g.engine->SetAutoPlay(FALSE);
+            g.turns = p.turns;
+        } else if (g.kind == MediaKind::Gif && p.kind == MediaKind::Gif && p.gifFrame >= 0) {
+            GifGoto(p.gifFrame);
+            g.gifShownAt = GetTickCount64();
+            if (p.paused != g.gifPaused) TogglePlay();
+            else if (!g.gifPaused) GifScheduleNext();
+            for (int i = 0; i < p.turns; ++i) Turn(1);
         }
     }
-    if (g.pendingCapture && save(g.pendingCapture.Get())) g.pendingCapture.Reset();
-    return !(g.unsaved && g.image) && !EditsUnsaved() && !g.pendingCapture;
+    UpdateTitle();
+    Invalidate();
+}
+
+// --- The bar with the tabs: below the bar at the top, as soon as there is a capture ---
+struct TabLayout {
+    float w = 0;
+    int first = 0, count = 0;
+    bool more = false;  // not all fit: there is a button with a list
+};
+
+static float TabBarHeight() {
+    if (g.fullscreen || g.inplace.on) return 0;
+    for (const Page& p : g.tabs)
+        if (p.capture) return std::round(30 * g.dpi);
+    return 0;
+}
+
+static bool InTabBar(int y) { return y >= TopBarHeight() && y < TopBarHeight() + TabBarHeight(); }
+
+static float TabListWidth() { return 58 * g.dpi; }
+
+static TabLayout LayoutTabs() {
+    TabLayout t;
+    const int n = static_cast<int>(g.tabs.size());
+    if (!n) return t;
+    float room = ClientRect().right - 8 * g.dpi;
+    t.count = n;
+    if (room / n < 130 * g.dpi) {
+        t.more = true;
+        room = std::max(1.0f, room - TabListWidth());
+        t.count = std::clamp(static_cast<int>(room / (130 * g.dpi)), 1, n);
+        t.first = std::clamp(g.tabFirst, 0, n - t.count);
+    }
+    t.w = std::min(room / t.count, 200 * g.dpi);
+    return t;
+}
+
+static D2D1_RECT_F TabRect(const TabLayout& t, int i) {
+    const float x = 4 * g.dpi + (i - t.first) * t.w, y = TopBarHeight();
+    return { std::round(x), y + std::round(3 * g.dpi), std::round(x + t.w - 2 * g.dpi), y + TabBarHeight() };
+}
+
+// Tab at the point, -2 for the button with the list, or -1.
+static int TabAt(int x, int y, bool& close) {
+    close = false;
+    if (!InTabBar(y)) return -1;
+    const TabLayout t = LayoutTabs();
+    if (t.more && x >= ClientRect().right - TabListWidth()) return -2;
+    for (int i = t.first; i < t.first + t.count; ++i) {
+        const D2D1_RECT_F r = TabRect(t, i);
+        if (x < r.left || x >= r.right) continue;
+        close = x >= r.right - 24 * g.dpi;
+        return i;
+    }
+    return -1;
+}
+
+static void ScrollToTab() {
+    if (g.tab < 0) return;
+    const TabLayout t = LayoutTabs();
+    g.tabFirst = g.tab < t.first ? g.tab : g.tab >= t.first + t.count ? g.tab - t.count + 1 : t.first;
+}
+
+// True if the file of the tab, if any, lacks what the tab shows.
+static bool TabUnsaved(int i) {
+    const Page& p = g.tabs[i];
+    const bool live = i == g.tab;
+    const annotate::Doc& doc = live ? g.doc : p.doc;
+    if (!(live ? g.image : p.image)) return false;
+    return (live ? g.unsaved : p.unsaved) || doc.Dirty() || (p.capture && doc.Rev() != (live ? g.fileRev : p.fileRev));
+}
+
+static std::wstring TabName(int i) {
+    const Page& p = g.tabs[i];
+    const bool live = i == g.tab;
+    const auto& files = live ? g.files : p.files;
+    const int index = live ? g.fileIndex : p.fileIndex;
+    return index >= 0 && index < static_cast<int>(files.size()) ? fs::path(files[index]).filename().wstring() : p.name;
+}
+
+static void DrawTabBar() {
+    const float h = TabBarHeight(), y = TopBarHeight(), u = g.dpi, width = static_cast<float>(ClientRect().right);
+    if (h <= 0) return;
+    const float line = std::max(1.0f, std::round(u));
+    FillBox(D2D1::RectF(0, y, width, y + h), D2D1::ColorF(theme::kButton));
+    FillBox(D2D1::RectF(0, y + h - line, width, y + h), D2D1::ColorF(theme::kGold));
+    const TabLayout t = LayoutTabs();
+    for (int i = t.first; i < t.first + t.count; ++i) {
+        const D2D1_RECT_F r = TabRect(t, i);
+        const bool active = i == g.tab, hot = i == g.hotTab;
+        FillBox(active ? r : D2D1::RectF(r.left, r.top, r.right, r.bottom - line),
+            D2D1::ColorF(active ? theme::kPearl : hot ? theme::kButtonHot : theme::kPanel));
+        if (active) FillBox(D2D1::RectF(r.left, r.top, r.right, r.top + 2 * line), D2D1::ColorF(theme::kFern));
+        const float cy = (r.top + r.bottom) / 2, s = std::round(5 * u), x = std::round(r.left + 14 * u), sy = std::round(cy);
+        FillBox(D2D1::RectF(x - s, sy - s, x + s, sy + s), D2D1::ColorF(TabUnsaved(i) ? theme::kUnsaved : theme::kSaved));
+        std::wstring name = TabName(i);
+        // "2026-12-11 23 05 03": in a narrow tab the time tells more than the date
+        if (g.tabs[i].capture && t.w < 190 * u && name.size() >= 19 && name[4] == L'-' && name[7] == L'-' && name[10] == L' ') name.erase(0, 11);
+        DrawLabel(name, g.fontTab.Get(), D2D1::RectF(r.left + 25 * u, r.top, std::max(r.left + 26 * u, r.right - 25 * u), r.bottom),
+            D2D1::ColorF(active ? theme::kInk : theme::kInkSoft));
+        if (active || hot) {
+            const D2D1_RECT_F c = D2D1::RectF(r.right - 22 * u, cy - 9 * u, r.right - 4 * u, cy + 9 * u);
+            if (hot && g.hotTabClose) {
+                g.brush->SetColor(D2D1::ColorF(theme::kGold));
+                g.rt->FillRoundedRectangle(D2D1::RoundedRect(c, 3 * u, 3 * u), g.brush.Get());
+            }
+            DrawLabel(L"\xE711", g.fontIconSmall.Get(), c, D2D1::ColorF(theme::kInk));
+        }
+    }
+    if (t.more) {
+        const D2D1_RECT_F r = D2D1::RectF(width - TabListWidth() + 4 * u, y + 4 * u, width - 4 * u, y + h - 4 * u);
+        g.brush->SetColor(D2D1::ColorF(g.hotTab == -2 ? theme::kButtonHot : theme::kPanel));
+        g.rt->FillRoundedRectangle(D2D1::RoundedRect(r, 3 * u, 3 * u), g.brush.Get());
+        DrawLabel(std::to_wstring(g.tabs.size()) + L"개 ▾", g.fontUiCenter.Get(), r, D2D1::ColorF(theme::kInk));
+    }
+    if (g.hotTab < t.first || g.hotTab >= t.first + t.count) return;
+    const std::wstring tip = g.hotTabClose ? std::wstring(L"탭 닫기 (Ctrl+W)")
+        : TabName(g.hotTab) + (TabUnsaved(g.hotTab) ? L"  ·  저장 안 됨" : L"  ·  저장됨");
+    ComPtr<IDWriteTextLayout> text;
+    if (FAILED(g.dwrite->CreateTextLayout(tip.c_str(), static_cast<UINT32>(tip.size()), g.fontTab.Get(), width, 26 * u, &text))) return;
+    DWRITE_TEXT_METRICS m{};
+    text->GetMetrics(&m);
+    const float w = m.width + 20 * u, x = std::clamp(TabRect(t, g.hotTab).left, 0.0f, std::max(0.0f, width - w));
+    FillNotice(D2D1::RectF(x, y + h + 4 * u, x + w, y + h + 30 * u), 4 * u);
+    g.brush->SetColor(D2D1::ColorF(theme::kInk));
+    g.rt->DrawTextLayout({ x + 10 * u, y + h + 4 * u }, text.Get(), g.brush.Get());
+}
+
+static void TabBarHover(int x, int y) {
+    bool close = false;
+    const int hot = g.showHelp || g.seeking || g.dragging || g.editDrag != EditDrag::None ? -1 : TabAt(x, y, close);
+    if (hot == g.hotTab && close == g.hotTabClose) return;
+    g.hotTab = hot;
+    g.hotTabClose = close;
+    Invalidate();
+    TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, g.hwnd, 0 };
+    TrackMouseEvent(&tme);
+}
+
+// The bar appeared, went away or has other tabs.
+static void TabsChanged() {
+    g.hotTab = -1;
+    ScrollToTab();
+    if (g.fit) FitView();
+    else if (g.imgW) KeepInView();
+    LayoutVideo();
+    UpdateTitle();
+    Invalidate();
+}
+
+static void ActivateTab(int i) {
+    if (i < 0 || i >= static_cast<int>(g.tabs.size()) || g.inplace.on) return;
+    if (i != g.tab) {
+        StashActive();
+        g.tab = i;
+        g.showHelp = false;
+        g.toast.clear();  // was about the other one
+        RestorePage(Page(g.tabs[i]));
+    }
+    TabsChanged();
+}
+
+static void StepTab(int delta) {
+    const int n = static_cast<int>(g.tabs.size());
+    if (!n || (n == 1 && g.tab == 0)) return;
+    ActivateTab(g.tab < 0 ? (delta > 0 ? 0 : n - 1) : ((g.tab + delta) % n + n) % n);
+}
+
+// Adds an empty tab for a capture and makes it the current one; the caller fills the screen.
+static void AddTab(const std::wstring& name) {
+    StashActive();
+    if (g.tabs.size() >= kMaxTabs)
+        for (size_t i = 0; i < g.tabs.size(); ++i)
+            if (g.tabs[i].capture && !TabUnsaved(static_cast<int>(i))) {
+                g.tabs.erase(g.tabs.begin() + i);
+                break;
+            }
+    Page p;
+    p.capture = true;
+    p.name = name;
+    for (int n = 2; std::any_of(g.tabs.begin(), g.tabs.end(), [&](const Page& o) { return o.name == p.name; }); ++n)
+        p.name = name + L" (" + std::to_wstring(n) + L")";
+    g.tabs.push_back(std::move(p));
+    g.tab = static_cast<int>(g.tabs.size()) - 1;
+    g.showHelp = false;
+    g.hotTab = -1;
+    ScrollToTab();
+}
+
+static std::wstring CaptureName() {
+    return g.inplace.on ? g.inplace.name : CaptureTab() && !g.tabs[g.tab].name.empty() ? g.tabs[g.tab].name : TimestampName();
+}
+
+// Tab `writer` has (over)written a file: a capture in another tab that was saved there has no file any more.
+static void FileWritten(const std::wstring& path, int writer) {
+    for (int i = 0; i < static_cast<int>(g.tabs.size()); ++i) {
+        Page& p = g.tabs[i];
+        const bool live = i == g.tab;
+        std::vector<std::wstring>& files = live ? g.files : p.files;
+        if (i == writer || !p.capture || files.empty() || _wcsicmp(files[0].c_str(), path.c_str()) != 0) continue;
+        files.clear();
+        (live ? g.fileIndex : p.fileIndex) = -1;
+        (live ? g.unsaved : p.unsaved) = true;
+    }
+}
+
+// The capture on screen is in this file now.
+static void ApplySaved(const std::wstring& path) {
+    FileWritten(path, g.tab);
+    g.files = { path };
+    g.fileIndex = 0;
+    g.unsaved = false;
+    g.doc.MarkSaved();
+    g.turnRev = 0;
+    g.fileRev = g.doc.Rev();
+    g.ownCaptures.push_back(path);
+}
+
+// Asks about unsaved content first; the tab stays if the user cancels.
+static void CloseTab(int i) {
+    if (i < 0 || i >= static_cast<int>(g.tabs.size()) || g.inplace.on) return;
+    if (i != g.tab && TabUnsaved(i)) ActivateTab(i);
+    if (i == g.tab) {
+        if (!ResolveUnsaved()) {
+            Invalidate();
+            return;
+        }
+        CloseMedia();
+        g.files.clear();
+        g.fileIndex = -1;
+        g.tab = -1;
+        g.tabs.erase(g.tabs.begin() + i);
+        if (!g.tabs.empty()) ActivateTab(std::min(i, static_cast<int>(g.tabs.size()) - 1));
+        else g.showHelp = false;
+    } else {
+        g.tabs.erase(g.tabs.begin() + i);
+        if (g.tab > i) --g.tab;
+    }
+    TabsChanged();
+}
+
+static void CloseSavedTabs() {
+    EndTextEdit(true);
+    for (int i = static_cast<int>(g.tabs.size()) - 1; i >= 0; --i)
+        if (g.tabs[i].capture && !TabUnsaved(i)) CloseTab(i);
+}
+
+// Writes a page to `path`, or if that is empty to a new file in the capture folder (else the default one).
+// Returns the file, empty on failure.
+static std::wstring WritePage(const Page& p, const std::wstring& path, const std::wstring& name) {
+    ComPtr<IWICBitmap> bmp = p.image;
+    annotate::Pixels pixels;
+    if (!p.doc.Empty() && FAILED(RenderEdited(p.image.Get(), p.doc, pixels, bmp))) return {};
+    if (!path.empty()) return SUCCEEDED(SaveImageFile(bmp.Get(), path)) ? path : std::wstring();
+    for (const std::wstring& dir : { g.set.saveFolder, DefaultCaptureFolder() }) {
+        const std::wstring file = NewPathNamed(dir, name, L".png");
+        if (SUCCEEDED(SaveImageFile(bmp.Get(), file))) return file;
+    }
+    return {};
+}
+
+static bool AnyCaptureUnsaved() {
+    for (size_t i = 0; i < g.tabs.size(); ++i)
+        if (g.tabs[i].capture && TabUnsaved(static_cast<int>(i))) return true;
+    return false;
+}
+
+static bool AnythingUnsaved() {
+    if (g.unsaved || EditsUnsaved()) return true;
+    for (size_t i = 0; i < g.tabs.size(); ++i)
+        if (TabUnsaved(static_cast<int>(i))) return true;
+    return false;
+}
+
+// Saves captures without a file to the capture folder, without questions. Changed ones go to their own file, or to
+// a new one if `quiet`: nobody was asked, so no file may be replaced; then the edits of other images are kept, too.
+// Returns the number of files written, or -1 if something could not be saved.
+static int SaveTabs(bool quiet) {
+    int saved = 0;
+    bool failed = !FinishInput();
+    for (int i = 0; i < static_cast<int>(g.tabs.size()); ++i) {
+        if (!TabUnsaved(i) || (!quiet && !g.tabs[i].capture)) continue;
+        const Page p = i == g.tab ? LivePage() : g.tabs[i];
+        if (quiet && !p.unsaved && !p.doc.Dirty()) continue;  // only turned
+        const bool hasFile = !p.unsaved && p.fileIndex >= 0 && p.fileIndex < static_cast<int>(p.files.size());
+        const std::wstring name = hasFile ? fs::path(p.files[p.fileIndex]).stem().wstring() : p.name;
+        std::wstring path;
+        if (hasFile && !quiet) path = WritePage(p, p.files[p.fileIndex], name);
+        if (path.empty()) path = WritePage(p, {}, name);
+        if (path.empty()) {
+            failed = true;
+            continue;
+        }
+        ++saved;
+        FileWritten(path, i);
+        if (i == g.tab) {
+            if (p.capture) ApplySaved(path);
+            else g.doc.MarkSaved();
+        } else {
+            Page& o = g.tabs[i];
+            o.doc.MarkSaved();
+            o.turnRev = 0;
+            if (p.capture) {
+                o.files = { path };
+                o.fileIndex = 0;
+                o.unsaved = false;
+                o.fileRev = o.doc.Rev();
+                g.ownCaptures.push_back(path);
+            }
+        }
+    }
+    UpdateTitle();
+    Invalidate();
+    return failed ? -1 : saved;
+}
+
+static void SaveAllCaptures() {
+    const int n = SaveTabs(false);
+    ShowToast(n < 0 ? std::wstring(L"일부 캡처를 저장하지 못했습니다. 빨간 네모가 남은 탭을 확인하세요.")
+                    : std::to_wstring(n) + L"개의 캡처를 저장했습니다: " + g.set.saveFolder);
+}
+
+// Before quitting. Returns false if the user wants to stay (or something could not be saved).
+static bool ResolveAll() {
+    EndTextEdit(true);
+    const int viewer = ViewerTab();
+    if (viewer >= 0 && TabUnsaved(viewer)) {
+        ActivateTab(viewer);
+        if (!ResolveUnsaved()) return false;
+    }
+    std::vector<int> open;
+    for (int i = 0; i < static_cast<int>(g.tabs.size()); ++i) {
+        const Page& p = g.tabs[i];
+        if (p.capture && (i == g.tab ? g.unsaved || g.doc.Dirty() : p.unsaved || p.doc.Dirty())) open.push_back(i);
+    }
+    if (open.empty()) return true;
+    if (open.size() == 1) {
+        ActivateTab(open[0]);
+        return ResolveUnsaved();
+    }
+    int r;
+    {
+        ModalScope modal;
+        r = MessageBoxW(g.hwnd, (L"저장하지 않은 캡처가 " + std::to_wstring(open.size()) + L"개 있습니다.\n모두 저장할까요?\n\n저장 폴더: " +
+            g.set.saveFolder).c_str(), kAppName, MB_YESNOCANCEL | MB_ICONQUESTION);
+    }
+    if (r == IDNO) return true;
+    if (r != IDYES) return false;
+    if (SaveTabs(false) >= 0) return true;
+    ModalScope modal;
+    MessageBoxW(g.hwnd, L"일부 캡처를 저장하지 못했습니다. 빨간 네모가 남은 탭을 확인하세요.", kAppName, MB_OK | MB_ICONERROR);
+    return false;
+}
+
+// The session is ending or an installer closes us: there is no time for questions, so keep unsaved captures
+// by writing them to the capture folder (or the default one if that fails).
+// Returns false if something could not be saved.
+static bool SaveUnsavedQuietly() {
+    EndTextEdit(true);
+    const bool ok = SaveTabs(true) >= 0;
+    if (g.inplace.on && (g.unsaved || g.doc.Dirty())) {  // not in a tab yet
+        if (WritePage(LivePage(), {}, g.inplace.name).empty()) return false;
+        g.unsaved = false;
+        g.doc.MarkSaved();
+    }
+    return ok;
+}
+
+static void ShowTabList(POINT pt) {
+    HMENU menu = CreatePopupMenu();
+    for (int i = 0; i < static_cast<int>(g.tabs.size()); ++i)
+        AppendMenuW(menu, MF_STRING | (i == g.tab ? MF_CHECKED : 0), static_cast<UINT_PTR>(i) + 1,
+            (TabName(i) + (TabUnsaved(i) ? L"\t저장 안 됨" : L"\t저장됨")).c_str());
+    int cmd;
+    {
+        ModalScope modal;
+        cmd = static_cast<int>(TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTALIGN, pt.x, pt.y, 0, g.hwnd, nullptr));
+    }
+    DestroyMenu(menu);
+    if (cmd) ActivateTab(cmd - 1);
+}
+
+static void ShowTabMenu(int i, POINT pt) {
+    ActivateTab(i);
+    const UINT image = g.kind == MediaKind::Image && g.image ? 0 : MF_GRAYED;
+    HMENU menu = CreatePopupMenu();
+    AppendMenuW(menu, MF_STRING | image, ID_SAVE_EDITS, L"저장\tCtrl+S");
+    AppendMenuW(menu, MF_STRING | image, ID_COPY, L"클립보드에 복사\tCtrl+C");
+    AppendMenuW(menu, MF_STRING | (g.fileIndex >= 0 ? 0 : MF_GRAYED), ID_REVEAL, L"파일이 있는 폴더 열기");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING | (AnyCaptureUnsaved() ? 0 : MF_GRAYED), ID_SAVE_ALL, L"저장 안 된 캡처 모두 저장");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, ID_CLOSE_TAB, L"탭 닫기\tCtrl+W");
+    AppendMenuW(menu, MF_STRING, ID_CLOSE_SAVED, L"저장된 캡처 탭 모두 닫기");
+    {
+        ModalScope modal;
+        TrackPopupMenu(menu, TPM_RIGHTBUTTON, pt.x, pt.y, 0, g.hwnd, nullptr);
+    }
+    DestroyMenu(menu);
+}
+
+static bool TabBarDown(int x, int y) {
+    if (!InTabBar(y)) return false;
+    SetFocus(g.hwnd);
+    bool close = false;
+    const int i = TabAt(x, y, close);
+    if (i == -2) {
+        POINT pt{ ClientRect().right, static_cast<LONG>(TopBarHeight() + TabBarHeight()) };
+        ClientToScreen(g.hwnd, &pt);
+        ShowTabList(pt);
+    } else if (close) {
+        CloseTab(i);
+    } else if (i >= 0) {
+        ActivateTab(i);
+    }
+    return true;
 }
 
 static void HandleCaptureResult(capture::Image& img) {
@@ -3912,27 +4544,20 @@ static void HandleCaptureResult(capture::Image& img) {
         ShowToast(L"캡처 이미지를 만들지 못했습니다.");
         return;
     }
-    g.pendingCapture = bmp;
-    const bool replace = ResolveUnsaved();  // the previous capture is about to be replaced
-    g.pendingCapture.Reset();
-    if (!replace) {
-        ShowToast(L"저장하지 않은 이전 캡처를 유지하고, 새 캡처는 취소했습니다.");
-        return;
-    }
+    AddTab(TimestampName());
+    ShowUnsavedImage(bmp);
     std::wstring msg = std::to_wstring(img.width) + L" × " + std::to_wstring(img.height) + L" 캡처";
     if (g.set.copyClipboard && SUCCEEDED(CopyImageToClipboard(bmp.Get()))) msg += L" · 클립보드에 복사됨";
     if (g.set.autoSave) {
         std::wstring path = NewCapturePath();
         if (SUCCEEDED(SaveImageFile(bmp.Get(), path))) {
-            OpenPath(path);
-            if (g.fileIndex >= 0) g.ownCaptures.push_back(g.files[g.fileIndex]);  // as listed: normalised
+            ApplySaved(path);
+            UpdateTitle();
             msg += L"\n저장: " + path;
         } else {
-            ShowUnsavedImage(bmp);
             msg += L"\n저장하지 못했습니다: " + path;
         }
     } else {
-        ShowUnsavedImage(bmp);
         msg += L" · Ctrl+S로 저장";
     }
     if (g.set.editAfterCapture && g.kind == MediaKind::Image && g.image) SetEditMode(true);
@@ -3949,38 +4574,21 @@ static void UpdateDpi(UINT dpi) {
     CreateFonts();
 }
 
-// Returns false (nothing changed) if the user keeps an older unsaved capture or the image can't be made.
+// Returns false (nothing changed) if the image can't be made.
 static bool InPlaceBegin(capture::Image& img, capture::Choice& choice, bool wasVisible) {
     ComPtr<IWICBitmap> bmp;
     if (FAILED(g.wic->CreateBitmapFromMemory(img.width, img.height, GUID_WICPixelFormat32bppPBGRA, img.width * 4,
             static_cast<UINT>(img.pixels.size() * 4), reinterpret_cast<BYTE*>(img.pixels.data()), &bmp)))
         return false;
-    if (g.unsaved || EditsUnsaved()) {
-        ShowWindow(g.hwnd, IsIconic(g.hwnd) ? SW_RESTORE : SW_SHOW);  // the question is about the capture in it
-        SetForegroundWindow(g.hwnd);
-        UpdateWindow(g.hwnd);
-        DestroyWindow(choice.overlay);
-        choice.overlay = nullptr;
-        g.pendingCapture = bmp;
-        const bool replace = ResolveUnsaved();
-        g.pendingCapture.Reset();
-        if (!replace) return false;
-    }
     App::InPlace& ip = g.inplace;
-    ip.files = g.files;
-    ip.fileIndex = g.fileIndex;
     ip.fullscreen = g.fullscreen;
-    ip.paused = g.kind == MediaKind::Gif ? g.gifPaused : g.engine && (g.engine->IsPaused() || g.engine->IsEnded());
-    ip.videoPos = g.engine ? g.engine->GetCurrentTime() : 0;
-    ip.gifFrame = g.gifIndex;
-    ip.rangeOn = g.rangeOn;
-    ip.rangeA = g.rangeA;
-    ip.rangeB = g.rangeB;
-    ip.turns = g.kind != MediaKind::Image ? g.turns : g.doc.ViewOnly() && g.turnRev == g.doc.Rev() ? g.imageTurns : 0;
+    ip.name = TimestampName();
+    ip.tab = g.tab;
+    CloakWindow(TRUE);
+    StashActive();
     ip.wasVisible = wasVisible;
     ip.backdrop = std::move(choice.backdrop);
 
-    CloakWindow(TRUE);
     if (g.fullscreen) ToggleFullscreen();
     GetWindowPlacement(g.hwnd, &ip.placement);
     WINDOWPLACEMENT normal = ip.placement;  // neither minimised nor maximised
@@ -4023,9 +4631,15 @@ static bool InPlaceBegin(capture::Image& img, capture::Choice& choice, bool wasV
     return true;
 }
 
-// Turns the window back into the viewer, as it was before. `saved`: the capture's new file, if any.
-static void InPlaceEnd(const std::wstring& saved) {
+// Turns the window back into the viewer: showing the capture in a tab of its own if it is to be kept (with or
+// without a file), else as it was before.
+static void InPlaceEnd(bool keep) {
     if (!g.inplace.on) return;
+    Page page;
+    if (keep) {
+        page = LivePage();
+        page.fit = true;
+    }
     App::InPlace ip = std::move(g.inplace);
     CloakWindow(TRUE);
     CloseMedia();
@@ -4042,26 +4656,14 @@ static void InPlaceEnd(const std::wstring& saved) {
     g.inplace = App::InPlace{};  // only now: until here WM_DPICHANGED must not resize the window
     UpdateDpi(GetDpiForWindow(g.hwnd));
     UpdateWindowIcons();
-    const bool shown = ip.wasVisible && !IsIconic(g.hwnd);
-    if (!saved.empty() && shown) {
-        BuildFileList(saved);
-        LoadCurrent();
-    } else if (ip.fileIndex >= 0) {
-        g.files = std::move(ip.files);
-        g.fileIndex = ip.fileIndex;
-        LoadCurrent();
-        if (g.kind == MediaKind::Video && g.engine) {  // continue where it was (loads asynchronously)
-            g.resumeAt = ip.videoPos;
-            if (ip.rangeOn) SetRange(ip.rangeA, ip.rangeB);
-            if (ip.paused) g.engine->SetAutoPlay(FALSE);
-        } else if (g.kind == MediaKind::Gif) {
-            GifGoto(ip.gifFrame);
-            g.gifShownAt = GetTickCount64();
-            if (ip.paused) TogglePlay();
-            else GifScheduleNext();
-        }
-        if (g.kind == MediaKind::Video) g.turns = ip.turns;
-        else for (int i = 0; i < ip.turns; ++i) Turn(1);
+    if (keep) {
+        AddTab(ip.name);
+        page.capture = true;
+        page.name = g.tabs[g.tab].name;
+        g.tabs[g.tab] = page;
+        RestorePage(page);
+    } else if (ip.tab >= 0) {
+        ActivateTab(ip.tab);
     }
     UpdateTitle();
     Invalidate();
@@ -4079,8 +4681,8 @@ static void InPlaceSave() {
     std::wstring path;
     if (!SaveWithDialog(bmp.Get(), path)) return;  // cancelled: keep editing
     const bool copied = g.set.copyClipboard && SUCCEEDED(CopyImageToClipboard(bmp.Get()));
-    InPlaceEnd(path);
-    g.ownCaptures.push_back(path);
+    ApplySaved(path);
+    InPlaceEnd(true);
     const bool balloon = !IsWindowVisible(g.hwnd) || IsIconic(g.hwnd);
     ShowToast(L"저장했습니다: " + path + (copied ? L"\n클립보드에도 복사했습니다." : L"") + (balloon ? L"\n(여기를 누르면 폴더를 엽니다)" : L""));
     if (balloon) g.balloonFile = path;
@@ -4093,8 +4695,8 @@ static void InPlaceCopy() {
         ShowToast(L"클립보드에 복사하지 못했습니다.");
         return;
     }
-    InPlaceEnd({});
-    ShowToast(L"캡처를 클립보드에 복사했습니다 (파일로는 저장하지 않음).");
+    InPlaceEnd(true);
+    ShowToast(L"캡처를 클립보드에 복사했습니다. 파일로는 저장하지 않았고, 탭에 남겨 두었습니다.");
 }
 
 static void InPlaceCancel() {
@@ -4103,7 +4705,7 @@ static void InPlaceCancel() {
         ModalScope modal;
         if (MessageBoxW(g.hwnd, L"편집한 내용을 버리고 캡처를 취소할까요?", kAppName, MB_YESNO | MB_ICONQUESTION) != IDYES) return;
     }
-    InPlaceEnd({});
+    InPlaceEnd(false);
 }
 
 // ---------------------------------------------------------------------------
@@ -4144,7 +4746,7 @@ static std::wstring FileToDrag(bool& temporary) {
     const fs::path dir = DragFolder() / std::to_wstring(GetTickCount64());
     std::error_code ec;
     fs::create_directories(dir, ec);
-    std::wstring name = onDisk ? fs::path(g.files[g.fileIndex]).stem().wstring() : TimestampName();
+    std::wstring name = onDisk ? fs::path(g.files[g.fileIndex]).stem().wstring() : CaptureName();
     if (name.size() > 60) name.resize(60);  // the whole path must stay below MAX_PATH
     while (!name.empty() && (IS_HIGH_SURROGATE(name.back()) || name.back() == L' ' || name.back() == L'.')) name.pop_back();
     if (name.empty()) name = TimestampName();
@@ -4194,7 +4796,7 @@ static void DragOut() {
     if (!dropped) discard();
     if (g.inplace.on) {
         if (dropped) {
-            InPlaceEnd({});
+            InPlaceEnd(true);
         } else {
             ShowWindow(g.hwnd, SW_SHOW);
             SetForegroundWindow(g.hwnd);
@@ -4265,7 +4867,7 @@ static void DoCapture(capture::Mode mode, bool repeat) {
     opt.chooseAction = true;  // regions only: adjust, then image / video / GIF
     opt.allowRecording = !recorder::Active();
     // Not while recording (the editor would be recorded) or when captures are saved right away.
-    opt.editInPlace = !recorder::Active() && g.set.editAfterCapture && !g.set.autoSave;
+    opt.editInPlace = !recorder::Active() && g.set.editAfterCapture && g.set.editOnScreen && !g.set.autoSave;
     capture::Image img;
     capture::Choice choice;
     bool ok = repeat ? capture::Repeat(g.lastCap, opt, img) : capture::Run(mode, opt, img, g.lastCap, &choice);
@@ -4279,7 +4881,7 @@ static void DoCapture(capture::Mode mode, bool repeat) {
         if (InPlaceBegin(img, choice, wasVisible)) return;  // `capturing` stays set until the editing ends
         if (choice.overlay) DestroyWindow(choice.overlay);
         if (hide) ShowWindow(g.hwnd, SW_SHOW);
-        ShowToast(L"새 캡처를 취소했습니다.");
+        ShowToast(L"캡처 이미지를 만들지 못했습니다.");
         g.capturing = false;
         return;
     }
@@ -4393,7 +4995,9 @@ static void ToggleRecording() {
 // Context menu
 // ---------------------------------------------------------------------------
 // Window context menu, or the tray icon menu (tray = true).
-static void ShowContextMenu(POINT pt, bool tray = false) {
+// `part` shows only one of the menus of the top bar, with the options that belong to it.
+enum class MenuPart { All, File, Capture, Record };
+static void ShowContextMenu(POINT pt, bool tray = false, MenuPart part = MenuPart::All) {
     HMENU menu = CreatePopupMenu(), cap = CreatePopupMenu(), opt = CreatePopupMenu();
     HMENU delay = CreatePopupMenu(), fixed = CreatePopupMenu();
     HMENU rec = CreatePopupMenu(), recOpt = CreatePopupMenu(), fps = CreatePopupMenu();
@@ -4474,6 +5078,8 @@ static void ShowContextMenu(POINT pt, bool tray = false) {
     AppendMenuW(opt, MF_STRING | (g.set.autoSave ? MF_CHECKED : 0), ID_OPT_AUTOSAVE, L"묻지 않고 저장 폴더에 자동 저장");
     AppendMenuW(opt, MF_STRING | (g.set.copyClipboard ? MF_CHECKED : 0), ID_OPT_CLIPBOARD, L"클립보드에 자동 복사");
     AppendMenuW(opt, MF_STRING | (g.set.editAfterCapture ? MF_CHECKED : 0), ID_OPT_EDIT, L"캡처 후 바로 편집");
+    AppendMenuW(opt, MF_STRING | (g.set.editOnScreen ? MF_CHECKED : 0) | (g.set.editAfterCapture && !g.set.autoSave ? 0 : MF_GRAYED),
+        ID_OPT_ONSCREEN, L"영역 캡처는 창 대신 화면 위에서 편집");
     AppendMenuW(opt, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(opt, MF_STRING, ID_OPEN_FOLDER, L"저장 폴더 열기");
     AppendMenuW(opt, MF_STRING, ID_CHANGE_FOLDER, L"저장 폴더 변경...");
@@ -4519,6 +5125,38 @@ static void ShowContextMenu(POINT pt, bool tray = false) {
 
     ComPtr<IWICBitmapSource> src;
     UINT imageFlag = CurrentImageSource(src) ? 0 : MF_GRAYED;
+    const auto show = [&pt](HMENU m) {
+        ModalScope modal;
+        TrackPopupMenu(m, TPM_RIGHTBUTTON, pt.x, pt.y, 0, g.hwnd, nullptr);
+    };
+    if (part != MenuPart::All) {
+        if (part == MenuPart::File) {
+            AppendMenuW(menu, MF_STRING, ID_OPEN, L"열기...\tCtrl+O");
+            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(menu, MF_STRING | (g.kind == MediaKind::Image ? imageFlag : MF_GRAYED), ID_SAVE_EDITS, L"저장\tCtrl+S");
+            AppendMenuW(menu, MF_STRING | imageFlag, ID_SAVEAS, L"다른 이름으로 저장...");
+            AppendMenuW(menu, MF_STRING | (AnyCaptureUnsaved() ? 0 : MF_GRAYED), ID_SAVE_ALL, L"저장 안 된 캡처 모두 저장");
+            AppendMenuW(menu, MF_STRING | imageFlag, ID_COPY, L"클립보드에 복사\tCtrl+C");
+            AppendMenuW(menu, MF_STRING | (g.fileIndex >= 0 ? 0 : MF_GRAYED), ID_REVEAL, L"파일이 있는 폴더 열기");
+            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(menu, MF_STRING | (g.tab >= 0 ? 0 : MF_GRAYED), ID_CLOSE_TAB, L"탭 닫기\tCtrl+W");
+            AppendMenuW(menu, MF_STRING, ID_CLOSE_SAVED, L"저장된 캡처 탭 모두 닫기");
+            AppendMenuW(menu, MF_STRING, ID_HOME, L"처음 화면\tCtrl+N");
+            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(menu, MF_STRING, ID_EXIT, L"종료");
+        } else if (part == MenuPart::Capture) {
+            AppendMenuW(cap, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(cap, MF_POPUP, reinterpret_cast<UINT_PTR>(opt), L"캡처 옵션");
+        } else {
+            AppendMenuW(rec, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(rec, MF_POPUP, reinterpret_cast<UINT_PTR>(recOpt), L"녹화 옵션");
+        }
+        show(part == MenuPart::File ? menu : part == MenuPart::Capture ? cap : rec);
+        if (part != MenuPart::Capture) DestroyMenu(opt);  // attached to nothing
+        if (part != MenuPart::Record) DestroyMenu(recOpt);
+        for (HMENU m : { cap, rec, prog, menu }) DestroyMenu(m);
+        return;
+    }
     AppendMenuW(menu, MF_STRING, ID_OPEN, L"열기...\tCtrl+O");
     AppendMenuW(menu, MF_STRING | (g.kind == MediaKind::None ? MF_GRAYED : 0), ID_HOME, L"처음 화면\tCtrl+N");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -4550,10 +5188,7 @@ static void ShowContextMenu(POINT pt, bool tray = false) {
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, ID_EXIT, L"종료");
 
-    {
-        ModalScope modal;
-        TrackPopupMenu(menu, TPM_RIGHTBUTTON, pt.x, pt.y, 0, g.hwnd, nullptr);
-    }
+    show(menu);
     DestroyMenu(menu);  // also destroys the submenus
 }
 
@@ -4584,10 +5219,16 @@ static void HideToTray() {
     }
 }
 
-// Ctrl+N: close the current file and go back to the start screen.
+// Ctrl+N: close the current file and go back to the start screen. Captures stay in their tabs.
 static void GoHome() {
-    if (!ResolveUnsaved()) return;
-    CloseMedia();
+    if (CaptureTab()) {
+        StashActive();
+    } else if (g.tab >= 0) {
+        if (!ResolveUnsaved()) return;
+        CloseMedia();
+        g.tabs.erase(g.tabs.begin() + g.tab);
+        g.tab = -1;
+    }
     g.files.clear();
     g.fileIndex = -1;
     g.showHelp = false;
@@ -4685,6 +5326,10 @@ static void OnCommand(UINT id) {
     case ID_SAVE_EDITS: SaveEdits(); break;
     case ID_REVEAL: if (g.fileIndex >= 0) RevealFile(g.files[g.fileIndex]); break;
     case ID_EDIT: SetEditMode(!g.edit); break;
+    case ID_SAVE_ALL: SaveAllCaptures(); break;
+    case ID_CLOSE_TAB: CloseTab(g.tab); break;
+    case ID_CLOSE_SAVED: CloseSavedTabs(); break;
+    case ID_OPT_ONSCREEN: g.set.editOnScreen = !g.set.editOnScreen; SaveSettings(); break;
     case ID_PRTSC_SETTINGS: OpenPrtScSettings(); break;
     case ID_OPT_EDIT: g.set.editAfterCapture = !g.set.editAfterCapture; SaveSettings(); break;
     case ID_RANGE: ToggleRange(); break;
@@ -4758,6 +5403,7 @@ static void OnPaint() {
             DrawWelcome();
         }
         DrawTopBar();
+        DrawTabBar();
         if (g.showHelp && g.kind != MediaKind::None) DrawHelpOverlay();
         DrawToast();
 
@@ -4788,11 +5434,11 @@ static bool TopBarDown(int x, int y, bool dbl) {
         ShowHelp(true);
     } else if (b == TB_ABOUT) {
         PostMessageW(g.hwnd, WM_COMMAND, ID_ABOUT, 0);
-    } else if (b == TB_MENU) {
+    } else if (b >= 0) {
         const RECT r = TopButtonRect(b);
         POINT pt{ r.left, r.bottom };
         ClientToScreen(g.hwnd, &pt);
-        ShowContextMenu(pt);
+        ShowContextMenu(pt, false, b == TB_FILE ? MenuPart::File : b == TB_CAPTURE ? MenuPart::Capture : b == TB_RECORD ? MenuPart::Record : MenuPart::All);
     }
     return true;
 }
@@ -4839,6 +5485,8 @@ static void OnKey(WPARAM vk) {
         else if (ctrl) SaveAsDialog();
         break;
     case 'E': SetEditMode(!g.edit); break;
+    case VK_TAB: StepTab(GetKeyState(VK_SHIFT) < 0 ? -1 : 1); break;
+    case 'W': case VK_F4: if (ctrl) CloseTab(g.tab); break;
     case 'N': if (ctrl) GoHome(); break;
     case 'R':
         if (ctrl) ToggleRecording();
@@ -4852,7 +5500,7 @@ static void OnKey(WPARAM vk) {
     case VK_PRIOR: case VK_BACK: Navigate(-1); break;
     case VK_NEXT: Navigate(1); break;
     case VK_HOME: NavigateTo(0); break;
-    case VK_END: NavigateTo(static_cast<int>(g.files.size()) - 1); break;
+    case VK_END: NavigateTo(INT_MAX); break;
     case VK_SPACE: TogglePlay(); break;
     case VK_UP: if (video) { g.volume = std::min(1.0, g.volume + 0.05); g.muted = false; ApplyVolume(); Invalidate(); } break;
     case VK_DOWN: if (video) { g.volume = std::max(0.0, g.volume - 0.05); ApplyVolume(); Invalidate(); } break;
@@ -4912,6 +5560,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         return 1;
     case WM_SIZE:
         if (g.rt) g.rt->Resize(D2D1::SizeU(LOWORD(lParam), HIWORD(lParam)));
+        ScrollToTab();
         if (g.fit) FitView();
         LayoutTextEdit();
         LayoutVideo();
@@ -4949,6 +5598,13 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         if (g.editDrag != EditDrag::None || g.inplace.on) return 0;
         EndTextEdit(true);
         int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+        POINT at{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+        ScreenToClient(hwnd, &at);
+        if (InTabBar(at.y)) {
+            g.tabFirst = LayoutTabs().first + (delta > 0 ? -1 : 1);
+            Invalidate();
+            return 0;
+        }
         if (g.kind == MediaKind::Video) {
             g.volume = std::clamp(g.volume + (delta > 0 ? 0.05 : -0.05), 0.0, 1.0);
             g.muted = false;
@@ -4963,7 +5619,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
     }
     case WM_LBUTTONDOWN: {
         int x = GET_X_LPARAM(lParam), y = GET_Y_LPARAM(lParam);
-        if (TopBarDown(x, y, false) || EditDown(x, y, false)) return 0;
+        if (TopBarDown(x, y, false) || TabBarDown(x, y) || EditDown(x, y, false)) return 0;
         SetFocus(hwnd);
         if (InMediaBar(y)) {
             if (const int part = RangeHit(x, y)) {
@@ -4993,9 +5649,15 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         }
         return 0;
     }
+    case WM_MBUTTONDOWN: {
+        bool close = false;
+        const int i = g.showHelp || g.editDrag != EditDrag::None ? -1 : TabAt(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), close);
+        if (i >= 0) CloseTab(i);
+        return 0;
+    }
     case WM_MOUSELEAVE:
-        if (g.hotButton >= 0 || g.hotTop >= 0) {
-            g.hotButton = g.hotTop = -1;
+        if (g.hotButton >= 0 || g.hotTop >= 0 || g.hotTab != -1) {
+            g.hotButton = g.hotTop = g.hotTab = -1;
             Invalidate();
         }
         return 0;
@@ -5034,6 +5696,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         return 0;
     case WM_MOUSEMOVE:
         TopBarHover(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+        TabBarHover(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
         if (EditMove(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam))) return 0;
         if (g.rangeDrag) {
             RangeMove(GET_X_LPARAM(lParam));
@@ -5075,7 +5738,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         }
         return 0;
     case WM_LBUTTONDBLCLK:
-        if (TopBarDown(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), true)) return 0;
+        if (TopBarDown(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), true) || TabBarDown(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam))) return 0;
         if (g.edit) {
             EditDown(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), true);
             return 0;
@@ -5168,6 +5831,12 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             ScreenToClient(hwnd, &cp);
             RECT rc = ClientRect();
             if (!PtInRect(&rc, cp)) break;
+            bool close = false;
+            const int tab = g.showHelp ? -1 : TabAt(cp.x, cp.y, close);
+            if (tab >= 0) {
+                ShowTabMenu(tab, pt);
+                return 0;
+            }
         }
         ShowContextMenu(pt);
         return 0;
@@ -5274,7 +5943,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             SetTimer(hwnd, TIMER_CLOSE, 300, nullptr);
             return 0;
         }
-        if (!ResolveUnsaved()) {
+        if (!ResolveAll()) {
             KillTimer(hwnd, TIMER_CLOSE);  // close requests that came in during the prompt are answered too
             return 0;
         }
@@ -5296,7 +5965,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         // Ask Windows to wait while WM_ENDSESSION finishes the files.
         if (recorder::Active()) ShutdownBlockReasonCreate(hwnd, L"화면 녹화를 저장하고 있습니다.");
         else if (g.trimJob) ShutdownBlockReasonCreate(hwnd, L"영상을 저장하고 있습니다.");
-        else if (g.unsaved || EditsUnsaved()) ShutdownBlockReasonCreate(hwnd, L"캡처를 저장하고 있습니다.");
+        else if (AnythingUnsaved()) ShutdownBlockReasonCreate(hwnd, L"캡처를 저장하고 있습니다.");
         // Only an installer's Restart Manager should start us again (quietly, in the tray). Registering this
         // all the time would also reopen the app at the next sign-in if "restart apps" is on in Windows.
         if (lParam & ENDSESSION_CLOSEAPP) {
