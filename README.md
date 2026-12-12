@@ -2,7 +2,7 @@
 
 <img src="assets/beetleview.png" width="96" alt="BeetleView 아이콘">
 
-**현재 버전: 0.19.1** · 변경 내역은 [CHANGELOG.md](CHANGELOG.md)
+**현재 버전: 0.19.2** · 변경 내역은 [CHANGELOG.md](CHANGELOG.md)
 
 Windows용 가벼운 미디어 뷰어 + 화면 캡처 도구입니다. C++로 작성했고, 외부 라이브러리 없이 Windows 기본 API(Win32, Direct2D, WIC, Media Foundation)만 사용합니다.
 
@@ -139,7 +139,8 @@ Windows용 가벼운 미디어 뷰어 + 화면 캡처 도구입니다. C++로 �
 `Enter`·더블클릭 이미지 캡처, `V` 동영상 녹화, `G` GIF 녹화, `Esc` 취소.
 
 선택 중: 방향키 1px 이동(`Shift`와 함께 10px), `Enter` 확인, `Esc`·우클릭 취소.
-다른 프로그램(캡처 도구, OneDrive 등)이 `PrtSc`를 쓰고 있으면 단축키 등록에 실패했다는 알림이 뜹니다. 이때는 우클릭 메뉴로 캡처하거나 Windows 설정 → 접근성 → 키보드의 "Print Screen 키를 사용하여 화면 캡처 열기"를 끄세요.
+Windows 11은 기본적으로 `PrtSc` 키로 Windows 캡처 도구를 엽니다. 이 설정이 켜져 있으면 BeetleView가 처음에 알려 주며, 우클릭 → 화면 캡처 맨 아래의 "해결 방법"에서 설정 화면을 열 수 있습니다(Windows 설정 → 접근성 → 키보드 → "Print Screen 키를 사용하여 화면 캡처 열기" 끄기). 설정은 직접 바꿔야 하며, `Shift+PrtSc` 등 다른 조합은 그대로 동작합니다.
+다른 프로그램(OneDrive 등)이 단축키를 먼저 등록했으면 등록에 실패했다는 알림이 뜹니다. 이때는 우클릭 메뉴로 캡처하세요.
 
 ## 빌드
 

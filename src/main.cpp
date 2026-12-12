@@ -114,6 +114,7 @@ enum : UINT {
     ID_ROTATE_LEFT, ID_ROTATE_RIGHT,
     ID_RANGE, ID_RANGE_START, ID_RANGE_END, ID_SAVE_RANGE,
     ID_REC_SOUND, ID_REC_MIC, ID_REC_LIMIT_OFF, ID_REC_LIMIT_ASK,
+    ID_PRTSC_SETTINGS,
     ID_DELAY_BASE = 200,   // + index into kDelays
     ID_FIXED_BASE = 220,   // + index into kFixedSizes
     ID_FPS_BASE = 240,     // + index into kFps
@@ -349,6 +350,7 @@ struct App {
     bool trayAdded = false;
     int trayRetries = 0;
     std::wstring balloonFile;        // a click on the balloon shows this file in its folder
+    bool balloonPrtSc = false;       // a click on the balloon explains how to free the PrtSc key
     recorder::Options recStarted;    // how the current recording was started
     std::wstring pendingBalloon;     // shown once the tray icon exists
     ULONGLONG pendingSince = 0;
@@ -1826,7 +1828,9 @@ static void TrayAdd() {
         nid.uVersion = NOTIFYICON_VERSION_4;
         Shell_NotifyIconW(NIM_SETVERSION, &nid);
         if (!g.pendingBalloon.empty()) {
+            const bool prtSc = g.balloonPrtSc;  // the message waiting is (also) about that
             if (GetTickCount64() - g.pendingSince < 10 * 60 * 1000) TrayBalloon(g.pendingBalloon);  // else: stale
+            g.balloonPrtSc = prtSc;
             g.pendingBalloon.clear();
         }
     } else {
@@ -1867,6 +1871,7 @@ static void TrayBalloon(const std::wstring& text) {
         g.pendingSince = GetTickCount64();
         return;
     }
+    g.balloonPrtSc = false;
     NOTIFYICONDATAW nid{ sizeof(nid) };
     nid.hWnd = g.hwnd;
     nid.uID = kTrayId;
@@ -2641,16 +2646,73 @@ static const HotkeyDef kHotkeys[] = {
     { 6, MOD_CONTROL | MOD_SHIFT | MOD_ALT, capture::Mode::Freehand, L"Ctrl+Shift+Alt+PrtSc" },
 };
 
-static void RegisterCaptureHotkeys() {
+// Windows can open its own Snipping Tool with the plain PrtSc key. It gets the key first, and registering the hotkey
+// still succeeds, so this setting is the only sign of it.
+static bool WindowsTakesPrtSc() {
+    wchar_t app[128]{};
+    DWORD len = ARRAYSIZE(app);
+    if (FAILED(AssocQueryStringW(ASSOCF_INIT_IGNOREUNKNOWN, ASSOCSTR_FRIENDLYAPPNAME, L"ms-screenclip", nullptr, app, &len))) return false;  // not installed
+    DWORD on = 0, size = sizeof(on);
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Control Panel\\Keyboard", L"PrintScreenKeyForSnippingEnabled", RRF_RT_REG_DWORD, nullptr, &on, &size) == ERROR_SUCCESS)
+        return on != 0;
+    // Never touched by the user: on by default in Windows 11 23H2 and later. (An update turned it on in 22H2, too, but
+    // which of those PCs have it can't be told.)
+    wchar_t build[16]{};
+    size = sizeof(build);
+    return RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", L"CurrentBuildNumber", RRF_RT_REG_SZ, nullptr, build,
+               &size) == ERROR_SUCCESS && _wtoi(build) >= 22631;
+}
+
+// The setting is the user's to change: explains it and opens the page.
+static void OpenPrtScSettings() {
+    {
+        ModalScope modal;
+        if (MessageBoxW(g.hwnd,
+                L"PrtSc 키를 누르면 BeetleView 대신 Windows 캡처 도구가 열리도록 Windows에 설정되어 있습니다.\n\n"
+                L"[확인]을 누르면 Windows 설정의 키보드 화면이 열립니다. 거기서\n"
+                L"'Print Screen 키를 사용하여 화면 캡처 열기'를 끄면 BeetleView가 PrtSc 키를 받을 수 있습니다.\n\n"
+                L"끄지 않아도 Shift+PrtSc(영역) 등 다른 캡처 단축키와 메뉴의 '화면 캡처'는 그대로 쓸 수 있습니다.",
+                L"PrtSc 키로 캡처하기", MB_OKCANCEL | MB_ICONINFORMATION | MB_SETFOREGROUND) != IDOK)
+            return;
+    }
+    if (reinterpret_cast<INT_PTR>(ShellExecuteW(g.hwnd, L"open", L"ms-settings:easeofaccess-keyboard", nullptr, nullptr, SW_SHOWNORMAL)) <= 32)
+        ShowToast(L"설정 화면을 열지 못했습니다. Windows 설정 → 접근성 → 키보드에서 바꿀 수 있습니다.");
+}
+
+// Says once that PrtSc goes elsewhere, and again only if the setting was off in between. A balloon may never be seen
+// (do not disturb), so the window says it once more when it opens.
+static void HintPrtSc(std::wstring text = {}) {
+    static const wchar_t* kShown = L"PrtScHintShown";
+    constexpr DWORD kBalloon = 1, kWindow = 2;
+    const DWORD shown = RegReadDword(kShown, 0);
+    const bool taken = WindowsTakesPrtSc(), balloon = !IsWindowVisible(g.hwnd) || IsIconic(g.hwnd);
+    if (!taken && shown) RegWriteDword(kShown, 0);
+    const bool say = taken && !(shown & (balloon ? kBalloon : kWindow));
+    if (say) {
+        if (!text.empty()) text += L"\n";
+        text += L"PrtSc 키는 지금 Windows 캡처 도구가 사용합니다. 다른 캡처 단축키는 그대로 쓸 수 있습니다.\n(해결 방법: 우클릭 → 화면 캡처 맨 아래)";
+    }
+    if (text.empty()) return;
+    ShowToast(text);
+    if (!say) return;
+    RegWriteDword(kShown, balloon ? shown | kBalloon : kBalloon | kWindow);
+    if (balloon) g.balloonPrtSc = true;  // a click on it does the same
+    else SetTimer(g.hwnd, TIMER_TOAST, 10000, nullptr);  // more to read than usual
+}
+
+// Returns what to tell the user if some could not be registered. `plain`: PrtSc itself could.
+static std::wstring RegisterCaptureHotkeys(bool& plain) {
     std::wstring failed;
+    plain = true;
     for (const auto& h : kHotkeys) {
         if (!RegisterHotKey(g.hwnd, h.id, h.mods | MOD_NOREPEAT, VK_SNAPSHOT)) {
             if (!failed.empty()) failed += L", ";
             failed += h.name;
+            if (!h.mods) plain = false;
         }
     }
-    if (!failed.empty())
-        ShowToast(L"다른 프로그램이 사용 중이라 캡처 단축키를 등록하지 못했습니다: " + failed + L"\n(우클릭 메뉴의 '화면 캡처'는 사용할 수 있습니다)");
+    if (failed.empty()) return {};
+    return L"다른 프로그램이 사용 중이라 캡처 단축키를 등록하지 못했습니다: " + failed + L"\n(우클릭 메뉴의 '화면 캡처'는 사용할 수 있습니다)";
 }
 
 static void UnregisterCaptureHotkeys() {
@@ -4389,6 +4451,10 @@ static void ShowContextMenu(POINT pt, bool tray = false) {
     AppendMenuW(cap, MF_STRING, ID_CAP_FREEHAND, L"자유형\tCtrl+Shift+Alt+PrtSc");
     AppendMenuW(cap, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(cap, MF_STRING | (g.lastCap.valid ? 0 : MF_GRAYED), ID_CAP_REPEAT, L"마지막 캡처 반복");
+    if (WindowsTakesPrtSc()) {
+        AppendMenuW(cap, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(cap, MF_STRING, ID_PRTSC_SETTINGS, L"PrtSc 키를 Windows 캡처 도구가 사용 중 · 해결 방법...");
+    }
 
     for (int i = 0; i < static_cast<int>(ARRAYSIZE(kDelays)); ++i) {
         std::wstring s = kDelays[i] ? std::to_wstring(kDelays[i]) + L"초" : L"없음";
@@ -4497,6 +4563,7 @@ static void ToggleFullscreen();
 static void ShowMainWindow() {
     ShowWindow(g.hwnd, IsIconic(g.hwnd) ? SW_RESTORE : SW_SHOW);
     SetForegroundWindow(g.hwnd);
+    if (g.toast.empty()) HintPrtSc();
 }
 
 // Hides the window to the tray (close button). Playback stops so nothing keeps making sound.
@@ -4618,6 +4685,7 @@ static void OnCommand(UINT id) {
     case ID_SAVE_EDITS: SaveEdits(); break;
     case ID_REVEAL: if (g.fileIndex >= 0) RevealFile(g.files[g.fileIndex]); break;
     case ID_EDIT: SetEditMode(!g.edit); break;
+    case ID_PRTSC_SETTINGS: OpenPrtScSettings(); break;
     case ID_OPT_EDIT: g.set.editAfterCapture = !g.set.editAfterCapture; SaveSettings(); break;
     case ID_RANGE: ToggleRange(); break;
     case ID_RANGE_START: SetRangeHere(true); break;
@@ -5270,6 +5338,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             break;
         case NIN_BALLOONUSERCLICK:
             if (!g.balloonFile.empty()) RevealFile(g.balloonFile);
+            else if (g.balloonPrtSc && g.modal == 0 && !g.capturing) OpenPrtScSettings();
             break;
         case WM_CONTEXTMENU:
             if (g.modal == 0 && !g.capturing) ShowContextMenu({ GET_X_LPARAM(wParam), GET_Y_LPARAM(wParam) }, true);
@@ -5415,7 +5484,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     }
     HWINEVENTHOOK fgHook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, OnForegroundChanged,
         0, 0, WINEVENT_OUTOFCONTEXT);
-    RegisterCaptureHotkeys();
+    bool plainKey = false;
+    const std::wstring failedKeys = RegisterCaptureHotkeys(plainKey);
     CleanDragFolder(false);
     if (HasRunEntry()) WriteRunEntry();  // keep the Run entry pointing at this exe (moved / reinstalled)
     if (RegisteredExeMissing()) RegisterFileTypes();
@@ -5424,6 +5494,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
         if (argc > 1 && argv[1][0] != L'\0' && !startInTray) OpenPath(argv[1]);
         LocalFree(argv);
     }
+    if (plainKey) HintPrtSc(failedKeys);
+    else ShowToast(failedKeys);
 
     MSG m;
     while (GetMessageW(&m, nullptr, 0, 0)) {
