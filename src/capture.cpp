@@ -224,7 +224,7 @@ struct ToolButton {
     bool cancel;
 };
 const ToolButton kButtons[] = {
-    { L"이미지 캡처 (Enter)", Action::Image, false },
+    { L"이미지 캡처 · 편집 (Enter)", Action::Image, false },
     { L"동영상 녹화 (V)", Action::Video, false },
     { L"GIF 녹화 (G)", Action::Gif, false },
     { L"취소 (Esc)", Action::Image, true },
@@ -904,7 +904,13 @@ bool RunOverlay(Mode mode, const Options& opt, Image* out, LastCapture& last, Ch
         TranslateMessage(&m);
         DispatchMessageW(&m);
     }
-    DestroyWindow(o.hwnd);
+    const bool keep = o.ok && o.opt.chooseAction && opt.editInPlace && o.action == Action::Image && !quit;
+    if (keep) {  // a still picture from now on
+        KillTimer(o.hwnd, 1);
+        SetWindowLongPtrW(o.hwnd, GWLP_USERDATA, 0);
+    } else {
+        DestroyWindow(o.hwnd);
+    }
     DeleteObject(o.font);
     if (quit) PostQuitMessage(static_cast<int>(m.wParam));
     if (!o.ok) return false;
@@ -916,7 +922,14 @@ bool RunOverlay(Mode mode, const Options& opt, Image* out, LastCapture& last, Ch
         if (o.action != Action::Image) return true;
     }
     if (out) {
-        if (!CopyOut(o.screen, o.result, *out)) return false;
+        if (!CopyOut(o.screen, o.result, *out)) {
+            if (keep) DestroyWindow(o.hwnd);
+            return false;
+        }
+        if (keep) {
+            CopyOut(o.dim, o.Bounds(), choice->backdrop);
+            choice->overlay = o.hwnd;
+        }
         if (opt.includeCursor) {
             // With the toolbar the mouse ends on a button: use where it was when the capture was started.
             POINT pos = cp;

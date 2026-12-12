@@ -26,6 +26,7 @@
 #include <shlobj.h>
 #include <knownfolders.h>
 #include <imm.h>
+#include <shellscalingapi.h>
 
 #include "annotate.h"
 #include "capture.h"
@@ -44,6 +45,7 @@
 #pragma comment(lib, "windowscodecs.lib")
 #pragma comment(lib, "mfplat.lib")
 #pragma comment(lib, "mfuuid.lib")
+#pragma comment(lib, "shcore.lib")
 #pragma comment(lib, "shlwapi.lib")
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "oleaut32.lib")
@@ -96,7 +98,7 @@ enum : UINT {
     ID_REC_FULL, ID_REC_REGION, ID_REC_WINDOW, ID_REC_FIXED, ID_REC_STOP, ID_REC_PAUSE,
     ID_REC_MP4, ID_REC_GIF, ID_REC_CURSOR, ID_REC_CLICKS, ID_REC_COUNTDOWN, ID_REC_OPEN_FOLDER, ID_REC_CHANGE_FOLDER,
     ID_TRAY_SHOW, ID_EXIT, ID_OPT_TRAY_CLOSE, ID_OPT_AUTOSTART,
-    ID_EDIT, ID_OPT_EDIT, ID_SAVE_EDITS,
+    ID_EDIT, ID_OPT_EDIT, ID_SAVE_EDITS, ID_REVEAL,
     ID_DELAY_BASE = 200,   // + index into kDelays
     ID_FIXED_BASE = 220,   // + index into kFixedSizes
     ID_FPS_BASE = 240,     // + index into kFps
@@ -111,7 +113,7 @@ enum class MediaKind { None, Image, Gif, Video };
 struct Settings {
     int delaySec = 0;
     bool hideWindow = true;
-    bool autoSave = true;
+    bool autoSave = false;           // save captures to saveFolder without asking
     bool copyClipboard = true;
     bool includeCursor = false;
     int fixedW = 640, fixedH = 480;
@@ -184,7 +186,7 @@ struct App {
     ComPtr<ID2D1HwndRenderTarget> rt;
     ComPtr<ID2D1DeviceContext> dc;
     ComPtr<ID2D1SolidColorBrush> brush;
-    ComPtr<IDWriteTextFormat> fontUi, fontCenter, fontTitle, fontBar, fontIcon;
+    ComPtr<IDWriteTextFormat> fontUi, fontUiCenter, fontCenter, fontTitle, fontBar, fontIcon;
 
     // Folder navigation
     std::vector<std::wstring> files;
@@ -228,6 +230,7 @@ struct App {
     ComPtr<IMFMediaEngine> engine;
     LONG_PTR engineGen = 0;
     bool videoReady = false;
+    double resumeAt = -1;            // where to continue once the video is loaded (< 0: from the start)
     DWORD vidW = 0, vidH = 0;
     bool seeking = false;
     bool muted = false;
@@ -256,6 +259,21 @@ struct App {
     HFONT textFont = nullptr;
     annotate::Item textDraft;
     int textItem = -1;               // existing item being retyped, -1 = new text
+    // Editing a region capture on the screen: the window covers all monitors without a frame, showing the
+    // darkened screen with the capture at its own place. `capturing` stays set until it ends.
+    struct InPlace {
+        bool on = false;
+        RECT area{}, mon{};              // the capture / the monitor it is on, client coordinates
+        capture::Image backdrop;
+        ComPtr<ID2D1Bitmap> bitmap;
+        WINDOWPLACEMENT placement{ sizeof(WINDOWPLACEMENT) };  // of the viewer, to go back to
+        bool wasVisible = false;
+        std::vector<std::wstring> files;  // what the viewer was showing
+        int fileIndex = -1;
+        bool fullscreen = false, paused = false;
+        double videoPos = 0;
+        int gifFrame = 0;
+    } inplace;
     std::vector<std::wstring> ownCaptures;  // files written by captures in this session
 
     // Capture
@@ -269,6 +287,7 @@ struct App {
     capture::LastCapture lastCap;
     bool trayAdded = false;
     int trayRetries = 0;
+    std::wstring balloonFile;        // a click on the balloon shows this file in its folder
     std::wstring pendingBalloon;     // shown once the tray icon exists
     ULONGLONG pendingSince = 0;
     bool fromTray = false;           // running a command of the tray menu
@@ -359,6 +378,9 @@ static bool HasMediaBar() {
 
 static float EditBarHeight();  // 0 unless editing
 static void EndTextEdit(bool keep);
+static void InPlaceSave();
+static void InPlaceCopy();
+static void InPlaceCancel();
 static bool EditsUnsaved();
 
 static RECT ClientRect() {
@@ -813,6 +835,7 @@ static void CloseMedia() {
     }
     ShowWindow(g.videoWnd, SW_HIDE);
     g.videoReady = false;
+    g.resumeAt = -1;
     g.vidW = g.vidH = 0;
     g.seeking = false;
 
@@ -974,10 +997,14 @@ static void ToggleFullscreen() {
 // Rendering
 // ---------------------------------------------------------------------------
 static HRESULT CreateFonts() {
-    g.fontUi.Reset(); g.fontCenter.Reset(); g.fontTitle.Reset(); g.fontBar.Reset(); g.fontIcon.Reset();
+    g.fontUi.Reset(); g.fontUiCenter.Reset(); g.fontCenter.Reset(); g.fontTitle.Reset(); g.fontBar.Reset(); g.fontIcon.Reset();
     const wchar_t* face = L"Malgun Gothic";
     HR(g.dwrite->CreateTextFormat(face, nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
         DWRITE_FONT_STRETCH_NORMAL, 14.0f * g.dpi, L"ko-kr", &g.fontUi));
+    HR(g.dwrite->CreateTextFormat(face, nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_FONT_STRETCH_NORMAL, 13.0f * g.dpi, L"ko-kr", &g.fontUiCenter));
+    g.fontUiCenter->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+    g.fontUiCenter->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     HR(g.dwrite->CreateTextFormat(face, nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
         DWRITE_FONT_STRETCH_NORMAL, 15.0f * g.dpi, L"ko-kr", &g.fontCenter));
     g.fontCenter->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
@@ -1011,6 +1038,7 @@ static HRESULT CreateDeviceResources() {
 }
 
 static void DiscardDeviceResources() {
+    g.inplace.bitmap.Reset();
     g.bitmap.Reset();
     g.brush.Reset();
     g.dc.Reset();
@@ -1018,6 +1046,10 @@ static void DiscardDeviceResources() {
 }
 
 static void EnsureBitmap() {
+    const capture::Image& back = g.inplace.backdrop;
+    if (g.inplace.on && !g.inplace.bitmap && !back.pixels.empty())
+        g.rt->CreateBitmap(D2D1::SizeU(back.width, back.height), back.pixels.data(), back.width * 4,
+            D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), 96.0f, 96.0f), &g.inplace.bitmap);
     if (g.kind == MediaKind::Image && g.image && !g.bitmap) {
         g.rt->CreateBitmapFromWicBitmap(g.image.Get(), nullptr, &g.bitmap);
     } else if (g.kind == MediaKind::Gif && !g.canvas.empty()) {
@@ -1216,7 +1248,7 @@ static void LoadSettings() {
     Settings& s = g.set;
     s.delaySec = std::clamp(static_cast<int>(RegReadDword(L"CaptureDelay", 0)), 0, 60);
     s.hideWindow = RegReadDword(L"HideBeforeCapture", 1) != 0;
-    s.autoSave = RegReadDword(L"AutoSave", 1) != 0;
+    s.autoSave = RegReadDword(L"AutoSaveCapture", 0) != 0;  // "AutoSave" was on by default up to 0.9: ignored
     s.copyClipboard = RegReadDword(L"CopyToClipboard", 1) != 0;
     s.includeCursor = RegReadDword(L"IncludeCursor", 0) != 0;
     s.fixedW = std::clamp(static_cast<int>(RegReadDword(L"FixedWidth", 640)), 16, 16384);
@@ -1244,7 +1276,7 @@ static void SaveSettings() {
     const Settings& s = g.set;
     RegWriteDword(L"CaptureDelay", static_cast<DWORD>(s.delaySec));
     RegWriteDword(L"HideBeforeCapture", s.hideWindow);
-    RegWriteDword(L"AutoSave", s.autoSave);
+    RegWriteDword(L"AutoSaveCapture", s.autoSave);
     RegWriteDword(L"CopyToClipboard", s.copyClipboard);
     RegWriteDword(L"IncludeCursor", s.includeCursor);
     RegWriteDword(L"FixedWidth", static_cast<DWORD>(s.fixedW));
@@ -1347,6 +1379,7 @@ static void TrayRemove() {
 }
 
 static void TrayBalloon(const std::wstring& text) {
+    g.balloonFile.clear();
     if (!g.trayAdded) {
         if (!g.pendingBalloon.empty()) g.pendingBalloon += L"\n";
         g.pendingBalloon += text;
@@ -1492,8 +1525,8 @@ static void FlushPendingNotice() {
 
 static void DrawToast() {
     if (g.toast.empty()) return;
-    RECT rc = ClientRect();
-    float maxW = std::max(100.0f, rc.right - 60 * g.dpi);
+    RECT rc = g.inplace.on ? g.inplace.mon : ClientRect();
+    float maxW = std::max(100.0f, rc.right - rc.left - 60 * g.dpi);
     ComPtr<IDWriteTextLayout> layout;
     if (FAILED(g.dwrite->CreateTextLayout(g.toast.c_str(), static_cast<UINT32>(g.toast.size()), g.fontUi.Get(), maxW,
             400 * g.dpi, &layout)))
@@ -1503,7 +1536,7 @@ static void DrawToast() {
     float pad = 10 * g.dpi;
     float w = m.width + pad * 2, h = m.height + pad * 2;
     float bottom = rc.bottom - 20 * g.dpi - (HasMediaBar() ? BarHeight() : 0);
-    D2D1_RECT_F r = D2D1::RectF((rc.right - w) / 2, bottom - h, (rc.right + w) / 2, bottom);
+    D2D1_RECT_F r = D2D1::RectF((rc.left + rc.right - w) / 2, bottom - h, (rc.left + rc.right + w) / 2, bottom);
     g.brush->SetColor(D2D1::ColorF(0, 0, 0, 0.8f));
     g.rt->FillRoundedRectangle(D2D1::RoundedRect(r, 8 * g.dpi, 8 * g.dpi), g.brush.Get());
     g.brush->SetColor(D2D1::ColorF(0xF0F0F0));
@@ -1665,6 +1698,7 @@ static bool CurrentImageSource(ComPtr<IWICBitmapSource>& out) {
 }
 
 static void CopyCurrentImage() {
+    if (g.inplace.on) return InPlaceCopy();
     EndTextEdit(true);
     ComPtr<IWICBitmapSource> src;
     if (!CurrentImageSource(src)) {
@@ -1701,7 +1735,7 @@ static bool SaveWithDialog(IWICBitmapSource* src, std::wstring& savedPath) {
     COMDLG_FILTERSPEC filters[] = { { L"PNG", L"*.png" }, { L"JPEG", L"*.jpg;*.jpeg" }, { L"BMP", L"*.bmp" } };
     dlg->SetFileTypes(ARRAYSIZE(filters), filters);
     dlg->SetDefaultExtension(L"png");
-    dlg->SetTitle(L"BeetleView - 다른 이름으로 저장");
+    dlg->SetTitle(g.unsaved ? L"BeetleView - 캡처를 저장할 폴더와 이름" : L"BeetleView - 다른 이름으로 저장");
     std::wstring name, folder;
     if (g.unsaved || g.fileIndex < 0) {
         name = TimestampName();
@@ -1740,11 +1774,16 @@ static bool SaveWithDialog(IWICBitmapSource* src, std::wstring& savedPath) {
         ShowToast(L"저장하지 못했습니다: " + path);
         return false;
     }
+    if (g.unsaved) {  // the next capture starts in the same folder
+        g.set.saveFolder = fs::path(path).parent_path().wstring();
+        SaveSettings();
+    }
     savedPath = path;
     return true;
 }
 
 static void SaveAsDialog() {
+    if (g.inplace.on) return InPlaceSave();
     EndTextEdit(true);
     ComPtr<IWICBitmapSource> src;
     if (!CurrentImageSource(src)) {
@@ -1927,8 +1966,9 @@ struct EditButton {
     RECT r;
 };
 
-// Lays the buttons out left to right, wrapping in narrow windows. Returns the height of the bar.
-static int LayoutEditBar(std::vector<EditButton>* out) {
+// Lays the buttons out left to right, wrapping when narrow: at the top of the window or, when editing on the
+// screen, next to the capture. Returns the area of the bar.
+static RECT LayoutEditBar(std::vector<EditButton>* out) {
     static const int groups[][annotate::kToolCount + 1] = {
         { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, -1 },
         { EB_COLOR, EB_COLOR + 1, EB_COLOR + 2, EB_COLOR + 3, EB_COLOR + 4, EB_COLOR + 5, -1 },
@@ -1937,8 +1977,9 @@ static int LayoutEditBar(std::vector<EditButton>* out) {
         { EB_COPY, EB_SAVE, EB_CLOSE, -1 },
     };
     const int pad = static_cast<int>(6 * g.dpi), cell = static_cast<int>(34 * g.dpi), gap = static_cast<int>(12 * g.dpi);
-    const int width = ClientRect().right;
-    int x = pad, y = pad;
+    const RECT m = g.inplace.mon;
+    const int width = g.inplace.on ? m.right - m.left : ClientRect().right;
+    int x = pad, y = pad, right = 0;
     for (const auto& grp : groups) {
         if (x > pad) x += gap;
         for (const int* id = grp; *id >= 0; ++id) {
@@ -1948,12 +1989,31 @@ static int LayoutEditBar(std::vector<EditButton>* out) {
             }
             if (out) out->push_back({ *id, { x, y, x + cell, y + cell } });
             x += cell;
+            right = std::max(right, x);
         }
     }
-    return y + cell + pad;
+    RECT bar{ 0, 0, width, y + cell + pad };
+    if (g.inplace.on) {  // below the capture, or above it, or inside its bottom edge when neither fits
+        bar.right = right + pad;
+        const RECT& a = g.inplace.area;
+        const int h = bar.bottom, dist = static_cast<int>(10 * g.dpi);
+        const int bx = std::clamp<int>(a.right - bar.right, m.left, std::max<int>(m.left, m.right - bar.right));
+        int by = a.bottom + dist;
+        if (by + h > m.bottom) by = a.top - dist - h;
+        if (by < m.top) by = std::min(a.bottom, m.bottom) - dist - h;
+        OffsetRect(&bar, bx, by);
+        if (out)
+            for (auto& e : *out) OffsetRect(&e.r, bx, by);
+    }
+    return bar;
 }
 
-static float EditBarHeight() { return g.edit ? static_cast<float>(LayoutEditBar(nullptr)) : 0.0f; }
+static float EditBarHeight() { return g.edit && !g.inplace.on ? static_cast<float>(LayoutEditBar(nullptr).bottom) : 0.0f; }
+
+static bool InEditBar(int x, int y) {
+    const RECT bar = LayoutEditBar(nullptr);
+    return PtInRect(&bar, { x, y }) != FALSE;
+}
 
 static int EditButtonAt(int x, int y) {
     std::vector<EditButton> b;
@@ -2160,6 +2220,7 @@ static void SetEditMode(bool on) {
 
 // Ctrl+S while editing: our own captures are updated in place, anything else goes through "save as".
 static void SaveEdits() {
+    if (g.inplace.on) return InPlaceSave();
     EndTextEdit(true);
     if (!ShowingOwnCapture()) {
         SaveAsDialog();
@@ -2230,7 +2291,7 @@ static void EditPress(int id) {
     case EB_DELETE: DeleteSelected(); break;
     case EB_COPY: CopyCurrentImage(); break;
     case EB_SAVE: SaveEdits(); break;
-    case EB_CLOSE: SetEditMode(false); break;
+    case EB_CLOSE: g.inplace.on ? InPlaceCancel() : SetEditMode(false); break;
     default:
         g.tool = static_cast<Tool>(id);
         g.selItem = -1;
@@ -2248,7 +2309,7 @@ static bool EditDown(int x, int y, bool dbl) {
         EditPress(btn);
         return true;
     }
-    if (y < EditBarHeight()) return true;
+    if (InEditBar(x, y)) return true;
     if (g.textEdit) {  // a click elsewhere finishes the text
         EndTextEdit(true);
         return true;
@@ -2273,7 +2334,7 @@ static bool EditDown(int x, int y, bool dbl) {
         }
         g.selItem = annotate::HitTest(EditGfx(), items, raw, tol);
         Invalidate();
-        if (g.selItem < 0) return dbl;  // empty spot: drag the image
+        if (g.selItem < 0) return dbl || g.inplace.on;  // empty spot: drag the image
         if (dbl && items[g.selItem].type == Tool::Text) {
             StartTextEdit(items[g.selItem].pts[0], g.selItem);
             return true;
@@ -2406,6 +2467,7 @@ static bool EditKey(WPARAM vk) {
     case VK_ESCAPE:
         if (g.showHelp) return false;
         if (ValidSelection()) g.selItem = -1;
+        else if (g.inplace.on) { InPlaceCancel(); return true; }
         else if (g.tool != Tool::Select) g.tool = Tool::Select;
         else SetEditMode(false);
         EditChanged();
@@ -2416,7 +2478,7 @@ static bool EditKey(WPARAM vk) {
 
 static HCURSOR EditCursor(int x, int y) {
     LPCWSTR id = IDC_ARROW;
-    if (y >= EditBarHeight()) {
+    if (!InEditBar(x, y)) {
         if (g.tool == Tool::Text) id = IDC_IBEAM;
         else if (g.tool != Tool::Select) id = IDC_CROSS;
         else if (g.editDrag != EditDrag::None || annotate::HitTest(EditGfx(), g.doc.Items(), ToImage(x, y, false), 6 * g.dpi / g.scale) >= 0)
@@ -2464,20 +2526,21 @@ static std::wstring EditButtonName(int id) {
     if (id >= EB_COLOR && id < EB_COLOR + kEditColorCount) return colors[id - EB_COLOR];
     if (id >= EB_SIZE && id < EB_SIZE + kEditSizeCount) return sizes[id - EB_SIZE];
     switch (id) {
-    case EB_UNDO: return L"실행 취소 (Ctrl+Z)";
-    case EB_REDO: return L"다시 실행 (Ctrl+Y)";
+    case EB_UNDO: return L"뒤로 · 실행 취소 (Ctrl+Z)";
+    case EB_REDO: return L"앞으로 · 다시 실행 (Ctrl+Y)";
     case EB_DELETE: return L"선택한 항목 삭제 (Delete)";
-    case EB_COPY: return L"클립보드에 복사 (Ctrl+C)";
-    case EB_SAVE: return L"저장 (Ctrl+S)";
-    case EB_CLOSE: return L"편집 끝내기 (E)";
+    case EB_COPY: return g.inplace.on ? L"복사하고 닫기 (Ctrl+C)" : L"클립보드에 복사 (Ctrl+C)";
+    case EB_SAVE: return g.inplace.on ? L"저장 · 폴더와 이름 고르기 (Ctrl+S)" : L"저장 (Ctrl+S)";
+    case EB_CLOSE: return g.inplace.on ? L"캡처 취소 (Esc)" : L"편집 끝내기 (E)";
     default: return L"";
     }
 }
 
 static void DrawEditBar() {
     std::vector<EditButton> buttons;
-    const float h = static_cast<float>(LayoutEditBar(&buttons));
-    FillBox(D2D1::RectF(0, 0, static_cast<float>(ClientRect().right), h), D2D1::ColorF(0x262626));
+    const RECT bar = LayoutEditBar(&buttons), view = g.inplace.on ? g.inplace.mon : ClientRect();
+    FillBox(D2D1::RectF(static_cast<float>(bar.left), static_cast<float>(bar.top), static_cast<float>(bar.right),
+        static_cast<float>(bar.bottom)), D2D1::ColorF(0x262626));
     RECT hot{};
     for (const auto& b : buttons) {
         const float pad = 2 * g.dpi;
@@ -2548,8 +2611,10 @@ static void DrawEditBar() {
     const std::wstring name = EditButtonName(g.hotButton);
     if (!name.empty()) {
         const float w = (name.size() * 13.0f + 20) * g.dpi;
-        const float x = std::clamp((hot.left + hot.right) / 2.0f - w / 2, 0.0f, std::max(0.0f, ClientRect().right - w));
-        const D2D1_RECT_F r = D2D1::RectF(x, h + 4 * g.dpi, x + w, h + 30 * g.dpi);
+        const float lo = static_cast<float>(view.left);
+        const float x = std::clamp((hot.left + hot.right) / 2.0f - w / 2, lo, std::max(lo, view.right - w));
+        const float y = bar.bottom + 30 * g.dpi <= view.bottom ? bar.bottom + 4 * g.dpi : bar.top - 30 * g.dpi;
+        const D2D1_RECT_F r = D2D1::RectF(x, y, x + w, y + 26 * g.dpi);
         g.brush->SetColor(D2D1::ColorF(0x101010, 0.92f));
         g.rt->FillRoundedRectangle(D2D1::RoundedRect(r, 4 * g.dpi, 4 * g.dpi), g.brush.Get());
         DrawLabel(name, g.fontCenter.Get(), r, D2D1::ColorF(0xF0F0F0));
@@ -2557,20 +2622,19 @@ static void DrawEditBar() {
 }
 
 // If an unsaved capture or unsaved edits are on screen, asks whether to save it before it is replaced.
-// Yes: save to the capture folder (or, if that fails, wherever the user picks). No: discard.
+// Yes: save where the user picks (our own captures: to their file). No: discard.
 // Returns false when the user cancelled, in which case the capture must be kept.
 static bool ResolveUnsaved() {
     EndTextEdit(true);
     const bool own = ShowingOwnCapture();
     if ((!g.unsaved || !g.image) && !EditsUnsaved()) return true;
-    const std::wstring path = own ? g.files[g.fileIndex] : NewCapturePath();
     int r;
     {
         ModalScope modal;
         r = MessageBoxW(g.hwnd,
-            (g.unsaved ? L"저장하지 않은 캡처가 있습니다.\n캡처 폴더에 저장할까요?\n\n" + g.set.saveFolder
-             : own     ? L"편집한 내용을 저장할까요?\n\n" + path
-                       : L"편집한 내용을 캡처 폴더에 새 이미지로 저장할까요?\n(원본은 그대로 둡니다)\n\n" + g.set.saveFolder).c_str(),
+            (g.unsaved ? std::wstring(L"저장하지 않은 캡처가 있습니다.\n저장할까요? (다음 화면에서 폴더와 이름을 고릅니다)")
+             : own     ? L"편집한 내용을 저장할까요?\n\n" + g.files[g.fileIndex]
+                       : std::wstring(L"편집한 내용을 저장할까요? (다음 화면에서 폴더와 이름을 고릅니다)")).c_str(),
             kAppName, MB_YESNOCANCEL | MB_ICONQUESTION);
     }
     if (r == IDCANCEL) return false;
@@ -2580,14 +2644,15 @@ static bool ResolveUnsaved() {
             ShowToast(L"편집한 이미지를 만들지 못했습니다.");
             return false;
         }
-        if (FAILED(SaveImageFile(bmp.Get(), path))) {
-            {
+        if (!own || FAILED(SaveImageFile(bmp.Get(), g.files[g.fileIndex]))) {
+            if (own) {
                 ModalScope modal;
-                MessageBoxW(g.hwnd, (L"캡처 폴더에 저장하지 못했습니다:\n" + path + L"\n\n다른 위치를 선택하세요.").c_str(),
+                MessageBoxW(g.hwnd, (L"저장하지 못했습니다:\n" + g.files[g.fileIndex] + L"\n\n다른 위치를 선택하세요.").c_str(),
                     kAppName, MB_OK | MB_ICONERROR);
             }
             std::wstring other;
             if (!SaveWithDialog(bmp.Get(), other)) return false;  // still not saved: keep it
+            if (g.unsaved) BuildFileList(other);  // a normal file from now on
         }
     }
     g.unsaved = false;
@@ -2621,11 +2686,14 @@ static void HandleCaptureResult(capture::Image& img) {
         // of the recording) and report it when the recording ends.
         ComPtr<IWICBitmap> rb;
         std::wstring path = NewCapturePath();
-        bool saved = SUCCEEDED(g.wic->CreateBitmapFromMemory(img.width, img.height, GUID_WICPixelFormat32bppPBGRA,
-                         img.width * 4, static_cast<UINT>(img.pixels.size() * 4),
-                         reinterpret_cast<BYTE*>(img.pixels.data()), &rb)) &&
-                     SUCCEEDED(SaveImageFile(rb.Get(), path));
-        if (saved && g.set.copyClipboard) CopyImageToClipboard(rb.Get());
+        const bool made = SUCCEEDED(g.wic->CreateBitmapFromMemory(img.width, img.height, GUID_WICPixelFormat32bppPBGRA,
+            img.width * 4, static_cast<UINT>(img.pixels.size() * 4), reinterpret_cast<BYTE*>(img.pixels.data()), &rb));
+        bool saved = made && SUCCEEDED(SaveImageFile(rb.Get(), path));
+        if (made && !saved) {  // the folder used last may be gone (USB stick, network)
+            path = NewTimestampPath(DefaultCaptureFolder(), L".png");
+            saved = SUCCEEDED(SaveImageFile(rb.Get(), path));
+        }
+        if (made && g.set.copyClipboard) CopyImageToClipboard(rb.Get());
         g.recNotes += saved ? L"\n녹화 중 캡처 저장: " + path : L"\n녹화 중 캡처를 저장하지 못했습니다: " + path;
         return;
     }
@@ -2662,6 +2730,179 @@ static void HandleCaptureResult(capture::Image& img) {
     ShowToast(msg);
 }
 
+// ---------------------------------------------------------------------------
+// Editing a region capture right on the screen (see App::InPlace)
+// ---------------------------------------------------------------------------
+static void CloakWindow(BOOL on) { DwmSetWindowAttribute(g.hwnd, DWMWA_CLOAK, &on, sizeof(on)); }  // no flicker while it changes
+
+static void UpdateDpi(UINT dpi) {
+    g.dpi = dpi / 96.0f;
+    CreateFonts();
+}
+
+// Returns false (nothing changed) if the user keeps an older unsaved capture or the image can't be made.
+static bool InPlaceBegin(capture::Image& img, capture::Choice& choice, bool wasVisible) {
+    ComPtr<IWICBitmap> bmp;
+    if (FAILED(g.wic->CreateBitmapFromMemory(img.width, img.height, GUID_WICPixelFormat32bppPBGRA, img.width * 4,
+            static_cast<UINT>(img.pixels.size() * 4), reinterpret_cast<BYTE*>(img.pixels.data()), &bmp)))
+        return false;
+    if (g.unsaved || EditsUnsaved()) {
+        ShowWindow(g.hwnd, IsIconic(g.hwnd) ? SW_RESTORE : SW_SHOW);  // the question is about the capture in it
+        SetForegroundWindow(g.hwnd);
+        UpdateWindow(g.hwnd);
+        DestroyWindow(choice.overlay);
+        choice.overlay = nullptr;
+        g.pendingCapture = bmp;
+        const bool replace = ResolveUnsaved();
+        g.pendingCapture.Reset();
+        if (!replace) return false;
+    }
+    App::InPlace& ip = g.inplace;
+    ip.files = g.files;
+    ip.fileIndex = g.fileIndex;
+    ip.fullscreen = g.fullscreen;
+    ip.paused = g.kind == MediaKind::Gif ? g.gifPaused : g.engine && (g.engine->IsPaused() || g.engine->IsEnded());
+    ip.videoPos = g.engine ? g.engine->GetCurrentTime() : 0;
+    ip.gifFrame = g.gifIndex;
+    ip.wasVisible = wasVisible;
+    ip.backdrop = std::move(choice.backdrop);
+
+    CloakWindow(TRUE);
+    if (g.fullscreen) ToggleFullscreen();
+    GetWindowPlacement(g.hwnd, &ip.placement);
+    WINDOWPLACEMENT normal = ip.placement;  // neither minimised nor maximised
+    normal.flags = 0;
+    normal.showCmd = SW_SHOWNORMAL;
+    SetWindowPlacement(g.hwnd, &normal);
+
+    const int vx = GetSystemMetrics(SM_XVIRTUALSCREEN), vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    HMONITOR mon = MonitorFromRect(&choice.area, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{ sizeof(mi) };
+    GetMonitorInfoW(mon, &mi);
+    ip.area = choice.area;
+    ip.mon = mi.rcMonitor;
+    OffsetRect(&ip.area, -vx, -vy);
+    OffsetRect(&ip.mon, -vx, -vy);
+    ip.on = true;
+    ShowUnsavedImage(bmp);
+    g.showHelp = false;
+    g.toast.clear();
+    SetWindowLongW(g.hwnd, GWL_STYLE, (GetWindowLongW(g.hwnd, GWL_STYLE) & ~WS_OVERLAPPEDWINDOW) | WS_POPUP);
+    SetWindowPos(g.hwnd, HWND_TOPMOST, vx, vy, GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        SWP_FRAMECHANGED);
+    UINT dx = 96, dy = 96;
+    if (SUCCEEDED(GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &dx, &dy))) UpdateDpi(dx);
+    g.fit = false;
+    g.scale = 1.0f;
+    g.offX = static_cast<float>(ip.area.left);
+    g.offY = static_cast<float>(ip.area.top);
+    if (g.tool == Tool::Select) g.tool = Tool::Rect;
+    SetEditMode(true);
+    UpdateWindow(g.hwnd);
+    CloakWindow(FALSE);
+    SetForegroundWindow(g.hwnd);
+    SetFocus(g.hwnd);
+    Invalidate();
+    UpdateWindow(g.hwnd);
+    DwmFlush();
+    if (choice.overlay) DestroyWindow(choice.overlay);
+    choice.overlay = nullptr;
+    return true;
+}
+
+// Turns the window back into the viewer, as it was before. `saved`: the capture's new file, if any.
+static void InPlaceEnd(const std::wstring& saved) {
+    if (!g.inplace.on) return;
+    App::InPlace ip = std::move(g.inplace);
+    CloakWindow(TRUE);
+    CloseMedia();
+    g.files.clear();
+    g.fileIndex = -1;
+    g.toast.clear();
+    g.fit = true;
+    const LONG style = GetWindowLongW(g.hwnd, GWL_STYLE);
+    SetWindowLongW(g.hwnd, GWL_STYLE, (style & ~WS_POPUP) | WS_OVERLAPPEDWINDOW);
+    SetWindowPos(g.hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED);
+    SetWindowPlacement(g.hwnd, &ip.placement);
+    if (ip.fullscreen && ip.wasVisible && !IsIconic(g.hwnd)) ToggleFullscreen();
+    if (!ip.wasVisible) ShowWindow(g.hwnd, SW_HIDE);
+    g.inplace = App::InPlace{};  // only now: until here WM_DPICHANGED must not resize the window
+    UpdateDpi(GetDpiForWindow(g.hwnd));
+    UpdateWindowIcons();
+    const bool shown = ip.wasVisible && !IsIconic(g.hwnd);
+    if (!saved.empty() && shown) {
+        BuildFileList(saved);
+        LoadCurrent();
+    } else if (ip.fileIndex >= 0) {
+        g.files = std::move(ip.files);
+        g.fileIndex = ip.fileIndex;
+        LoadCurrent();
+        if (g.kind == MediaKind::Video && g.engine) {  // continue where it was (loads asynchronously)
+            g.resumeAt = ip.videoPos;
+            if (ip.paused) g.engine->SetAutoPlay(FALSE);
+        } else if (g.kind == MediaKind::Gif) {
+            GifGoto(ip.gifFrame);
+            g.gifShownAt = GetTickCount64();
+            if (ip.paused) TogglePlay();
+            else GifScheduleNext();
+        }
+    }
+    UpdateTitle();
+    Invalidate();
+    CloakWindow(FALSE);
+    g.capturing = false;
+}
+
+static void InPlaceSave() {
+    EndTextEdit(true);
+    ComPtr<IWICBitmap> bmp;
+    if (FAILED(ImageToSave(bmp))) {
+        ShowToast(L"편집한 이미지를 만들지 못했습니다.");
+        return;
+    }
+    std::wstring path;
+    if (!SaveWithDialog(bmp.Get(), path)) return;  // cancelled: keep editing
+    const bool copied = g.set.copyClipboard && SUCCEEDED(CopyImageToClipboard(bmp.Get()));
+    InPlaceEnd(path);
+    g.ownCaptures.push_back(path);
+    const bool balloon = !IsWindowVisible(g.hwnd) || IsIconic(g.hwnd);
+    ShowToast(L"저장했습니다: " + path + (copied ? L"\n클립보드에도 복사했습니다." : L"") + (balloon ? L"\n(여기를 누르면 폴더를 엽니다)" : L""));
+    if (balloon) g.balloonFile = path;
+}
+
+static void InPlaceCopy() {
+    EndTextEdit(true);
+    ComPtr<IWICBitmap> bmp;
+    if (FAILED(ImageToSave(bmp)) || FAILED(CopyImageToClipboard(bmp.Get()))) {
+        ShowToast(L"클립보드에 복사하지 못했습니다.");
+        return;
+    }
+    InPlaceEnd({});
+    ShowToast(L"캡처를 클립보드에 복사했습니다 (파일로는 저장하지 않음).");
+}
+
+static void InPlaceCancel() {
+    EndTextEdit(true);
+    if (!g.doc.Empty()) {
+        ModalScope modal;
+        if (MessageBoxW(g.hwnd, L"편집한 내용을 버리고 캡처를 취소할까요?", kAppName, MB_YESNO | MB_ICONQUESTION) != IDYES) return;
+    }
+    InPlaceEnd({});
+}
+
+static void DrawInPlaceBackdrop() {
+    if (g.inplace.bitmap) g.rt->DrawBitmap(g.inplace.bitmap.Get());
+    const RECT &a = g.inplace.area, &m = g.inplace.mon;
+    const float t = std::round(2 * g.dpi);
+    FillBox(D2D1::RectF(a.left - t, a.top - t, a.right + t, a.bottom + t), D2D1::ColorF(0xEB3C3C));
+    const float w = 620 * g.dpi, x = (m.left + m.right - w) / 2, y = m.top + 16 * g.dpi;
+    const D2D1_RECT_F r = D2D1::RectF(x, y, x + w, y + 30 * g.dpi);
+    if (a.top < r.bottom + 4 * g.dpi) return;  // would cover the capture
+    FillBox(r, D2D1::ColorF(0x181818));
+    DrawLabel(L"영역 위에 그리세요   ·   Ctrl+Z / Ctrl+Y: 뒤로 / 앞으로   ·   Ctrl+S: 저장   ·   Ctrl+C: 복사   ·   Esc: 취소",
+        g.fontUiCenter.Get(), r, D2D1::ColorF(0xF0F0F0));
+}
+
 static void BeginRecording(const RECT& area, bool gif, bool restore);
 
 static void DoCapture(capture::Mode mode, bool repeat) {
@@ -2671,7 +2912,7 @@ static void DoCapture(capture::Mode mode, bool repeat) {
         return;
     }
     g.capturing = true;
-    const bool wasShown = IsWindowVisible(g.hwnd) && !IsIconic(g.hwnd);
+    const bool wasVisible = IsWindowVisible(g.hwnd) != FALSE, wasShown = wasVisible && !IsIconic(g.hwnd);
     const bool hide = g.set.hideWindow && wasShown;
 
     capture::Options opt;
@@ -2701,12 +2942,23 @@ static void DoCapture(capture::Mode mode, bool repeat) {
     }
     opt.chooseAction = true;  // regions only: adjust, then image / video / GIF
     opt.allowRecording = !recorder::Active();
+    // Not while recording (the editor would be recorded) or when captures are saved right away.
+    opt.editInPlace = !recorder::Active() && g.set.editAfterCapture && !g.set.autoSave;
     capture::Image img;
     capture::Choice choice;
     bool ok = repeat ? capture::Repeat(g.lastCap, opt, img) : capture::Run(mode, opt, img, g.lastCap, &choice);
     if (ok && choice.action != capture::Action::Image) {
         g.capturing = false;
         BeginRecording(choice.area, choice.action == capture::Action::Gif, hide);
+        return;
+    }
+
+    if (ok && choice.overlay) {
+        if (InPlaceBegin(img, choice, wasVisible)) return;  // `capturing` stays set until the editing ends
+        if (choice.overlay) DestroyWindow(choice.overlay);
+        if (hide) ShowWindow(g.hwnd, SW_SHOW);
+        ShowToast(L"새 캡처를 취소했습니다.");
+        g.capturing = false;
         return;
     }
 
@@ -2862,9 +3114,9 @@ static void ShowContextMenu(POINT pt, bool tray = false) {
     AppendMenuW(opt, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(opt, MF_STRING | (g.set.includeCursor ? MF_CHECKED : 0), ID_OPT_CURSOR, L"마우스 커서 포함");
     AppendMenuW(opt, MF_STRING | (g.set.hideWindow ? MF_CHECKED : 0), ID_OPT_HIDE, L"캡처 전에 BeetleView 숨기기");
-    AppendMenuW(opt, MF_STRING | (g.set.autoSave ? MF_CHECKED : 0), ID_OPT_AUTOSAVE, L"자동 저장");
+    AppendMenuW(opt, MF_STRING | (g.set.autoSave ? MF_CHECKED : 0), ID_OPT_AUTOSAVE, L"묻지 않고 저장 폴더에 자동 저장");
     AppendMenuW(opt, MF_STRING | (g.set.copyClipboard ? MF_CHECKED : 0), ID_OPT_CLIPBOARD, L"클립보드에 자동 복사");
-    AppendMenuW(opt, MF_STRING | (g.set.editAfterCapture ? MF_CHECKED : 0), ID_OPT_EDIT, L"캡처 후 편집 도구 표시");
+    AppendMenuW(opt, MF_STRING | (g.set.editAfterCapture ? MF_CHECKED : 0), ID_OPT_EDIT, L"캡처 후 바로 편집");
     AppendMenuW(opt, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(opt, MF_STRING, ID_OPEN_FOLDER, L"저장 폴더 열기");
     AppendMenuW(opt, MF_STRING, ID_CHANGE_FOLDER, L"저장 폴더 변경...");
@@ -2919,6 +3171,7 @@ static void ShowContextMenu(POINT pt, bool tray = false) {
         L"이미지 편집 (도형 · 글씨 · 모자이크)\tE");
     AppendMenuW(menu, MF_STRING | imageFlag, ID_COPY, L"클립보드에 복사\tCtrl+C");
     AppendMenuW(menu, MF_STRING | imageFlag, ID_SAVEAS, L"다른 이름으로 저장...\tCtrl+S");
+    AppendMenuW(menu, MF_STRING | (g.fileIndex >= 0 ? 0 : MF_GRAYED), ID_REVEAL, L"파일이 있는 폴더 열기");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING | (g.fullscreen ? MF_CHECKED : 0), ID_FULLSCREEN, L"전체 화면\tF");
     AppendMenuW(menu, MF_STRING, ID_HELP, L"도움말\tF1");
@@ -2971,6 +3224,13 @@ static void ShowAbout() {
         L"\n\n이미지 · GIF · 동영상 뷰어 + 화면 캡처 · 녹화\nhttps://github.com/jileeun/beetleview";
     ModalScope modal;
     MessageBoxW(g.hwnd, text.c_str(), L"BeetleView 정보", MB_OK | MB_ICONINFORMATION);
+}
+
+// Opens the file's folder in Explorer with the file selected.
+static void RevealFile(const std::wstring& path) {
+    PIDLIST_ABSOLUTE pidl = ILCreateFromPathW(path.c_str());
+    if (!pidl || FAILED(SHOpenFolderAndSelectItems(pidl, 0, nullptr, 0))) ShowToast(L"파일을 찾지 못했습니다: " + path);
+    ILFree(pidl);
 }
 
 static void OnCommand(UINT id) {
@@ -3028,6 +3288,7 @@ static void OnCommand(UINT id) {
     case ID_COPY: CopyCurrentImage(); break;
     case ID_SAVEAS: SaveAsDialog(); break;
     case ID_SAVE_EDITS: SaveEdits(); break;
+    case ID_REVEAL: if (g.fileIndex >= 0) RevealFile(g.files[g.fileIndex]); break;
     case ID_EDIT: SetEditMode(!g.edit); break;
     case ID_OPT_EDIT: g.set.editAfterCapture = !g.set.editAfterCapture; SaveSettings(); break;
     case ID_FULLSCREEN: ToggleFullscreen(); break;
@@ -3066,6 +3327,7 @@ static void OnPaint() {
             DrawLabel(g.errorText, g.fontCenter.Get(), full, D2D1::ColorF(0xFF7B72));
         } else if (g.kind == MediaKind::Image || g.kind == MediaKind::Gif) {
             EnsureBitmap();
+            if (g.inplace.on) DrawInPlaceBackdrop();
             DrawImage();
             DrawAnnotations();
             if (g.edit) DrawEditBar();
@@ -3102,6 +3364,10 @@ static bool InMediaBar(int y) {
 static void OnKey(WPARAM vk) {
     if (EditKey(vk)) return;
     bool ctrl = GetKeyState(VK_CONTROL) < 0;
+    if (g.inplace.on) {  // none of the viewer's keys
+        if (ctrl && vk == 'C') InPlaceCopy();
+        return;
+    }
     bool video = g.kind == MediaKind::Video;
     RECT rc = ClientRect();
     switch (vk) {
@@ -3187,6 +3453,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         return 0;
     }
     case WM_DPICHANGED: {
+        if (g.inplace.on) return 0;  // covers all monitors; uses the DPI of the one with the capture
         g.dpi = HIWORD(wParam) / 96.0f;
         CreateFonts();
         UpdateWindowIcons();
@@ -3197,11 +3464,14 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
     case WM_KEYDOWN:
     case WM_SYSKEYDOWN:
         if (msg == WM_SYSKEYDOWN && wParam != VK_RETURN) break;
-        if (msg == WM_SYSKEYDOWN && wParam == VK_RETURN) { ToggleFullscreen(); return 0; }  // Alt+Enter
+        if (msg == WM_SYSKEYDOWN && wParam == VK_RETURN) {
+            if (!g.inplace.on) ToggleFullscreen();
+            return 0;
+        }  // Alt+Enter
         OnKey(wParam);
         return 0;
     case WM_MOUSEWHEEL: {
-        if (g.editDrag != EditDrag::None) return 0;
+        if (g.editDrag != EditDrag::None || g.inplace.on) return 0;
         EndTextEdit(true);
         int delta = GET_WHEEL_DELTA_WPARAM(wParam);
         if (g.kind == MediaKind::Video) {
@@ -3369,6 +3639,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             if (h.id == static_cast<int>(wParam)) DoCapture(h.mode, false);
         return 0;
     case WM_CONTEXTMENU: {
+        if (g.inplace.on) return 0;
         POINT pt{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
         if (pt.x == -1 && pt.y == -1) {  // keyboard (Shift+F10 / menu key)
             RECT rc = ClientRect();
@@ -3438,6 +3709,8 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         case MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA:
             g.videoReady = true;
             g.engine->GetNativeVideoSize(&g.vidW, &g.vidH);
+            if (g.resumeAt >= 0) g.engine->SetCurrentTime(g.resumeAt);
+            g.resumeAt = -1;
             LayoutVideo();
             Invalidate();
             break;
@@ -3458,6 +3731,10 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         }
         return 0;
     case WM_SYSCOMMAND:
+        if ((wParam & 0xFFF0) == SC_CLOSE && g.inplace.on) {
+            if (g.modal == 0) InPlaceCancel();  // else: answer the open dialog first
+            return 0;
+        }
         // The user's close button / Alt+F4 hides to the tray to keep the capture hotkeys. A plain WM_CLOSE
         // (our "exit" command, taskkill, an installer) really closes.
         if ((wParam & 0xFFF0) == SC_CLOSE && g.set.trayOnClose && g.trayAdded) {
@@ -3524,6 +3801,9 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         case NIN_SELECT:     // left click (version 4 sends this instead of a plain button-up)
         case NIN_KEYSELECT:  // Enter / Space on the focused icon
             ShowMainWindow();
+            break;
+        case NIN_BALLOONUSERCLICK:
+            if (!g.balloonFile.empty()) RevealFile(g.balloonFile);
             break;
         case WM_CONTEXTMENU:
             if (g.modal == 0 && !g.capturing) ShowContextMenu({ GET_X_LPARAM(wParam), GET_Y_LPARAM(wParam) }, true);
