@@ -206,6 +206,7 @@ struct App {
     bool dragging = false;
     POINT dragStart{};
     float dragOffX = 0, dragOffY = 0;
+    bool dragOutReady = false;       // dragging the image now means dragging a copy out, not moving it
 
     // Static image
     ComPtr<IWICBitmap> image;
@@ -383,6 +384,7 @@ static void EndTextEdit(bool keep);
 static void InPlaceSave();
 static void InPlaceCopy();
 static void InPlaceCancel();
+static void DragOut();
 static bool EditsUnsaved();
 
 static RECT ClientRect() {
@@ -1092,6 +1094,7 @@ static const wchar_t* kHelpText =
     L"화면 녹화  Ctrl+R 영역 녹화  ·  녹화 중: F9 중지 · Shift+F9 일시정지\n"
     L"창을 닫아도 트레이에 남아 캡처 단축키 동작  ·  종료  트레이 아이콘 우클릭 → 종료\n"
     L"이미지 편집  E  (도형 · 화살표 · 형광펜 · 글씨 · 번호 · 모자이크)\n"
+    L"밖으로 사본 보내기  이미지를 끌어다 놓기 (편집 중에는 도구 막대의 공유 버튼을 끌기)\n"
     L"클립보드 복사  Ctrl+C  ·  저장  Ctrl+S  ·  처음 화면  Ctrl+N  ·  메뉴  우클릭\n"
     L"도움말  F1";
 
@@ -1274,7 +1277,7 @@ static void DrawWelcome() {
 static void DrawHelpOverlay() {
     RECT rc = ClientRect();
     float w = static_cast<float>(rc.right), h = static_cast<float>(rc.bottom);
-    float pw = std::min(w - 20 * g.dpi, 640 * g.dpi), ph = std::min(h - 20 * g.dpi, 336 * g.dpi);
+    float pw = std::min(w - 20 * g.dpi, 640 * g.dpi), ph = std::min(h - 20 * g.dpi, 356 * g.dpi);
     D2D1_RECT_F r = D2D1::RectF((w - pw) / 2, (h - ph) / 2, (w + pw) / 2, (h + ph) / 2);
     FillNotice(r, 10 * g.dpi);
     DrawLabel(kHelpText, g.fontCenter.Get(), r, D2D1::ColorF(theme::kInk));
@@ -1530,7 +1533,10 @@ static bool IsTrayStart(const wchar_t* arg) {
 // Removes the "start with Windows" entry if it belongs to this exe (another copy may have its own).
 // Leaves a note so that UninstallRollback can restore it.
 static const wchar_t* kAutostartNote = L"AutostartRemoved";
+static void CleanDragFolder(bool all);
+
 static void UninstallCleanup() {
+    CleanDragFolder(true);
     RegDeleteKeyValueW(HKEY_CURRENT_USER, kRegKey, kAutostartNote);
     wchar_t cmd[2048];
     DWORD size = sizeof(cmd);
@@ -2046,7 +2052,7 @@ constexpr int kEditColorCount = static_cast<int>(ARRAYSIZE(kEditColors));
 constexpr int kEditSizeCount = 3;
 
 // Toolbar buttons: tools are 0..9, then these.
-enum : int { EB_COLOR = 20, EB_SIZE = 40, EB_UNDO = 50, EB_REDO, EB_DELETE, EB_COPY, EB_SAVE, EB_CLOSE };
+enum : int { EB_COLOR = 20, EB_SIZE = 40, EB_UNDO = 50, EB_REDO, EB_DELETE, EB_DRAG, EB_COPY, EB_SAVE, EB_CLOSE };
 
 struct EditButton {
     int id;
@@ -2061,7 +2067,7 @@ static RECT LayoutEditBar(std::vector<EditButton>* out) {
         { EB_COLOR, EB_COLOR + 1, EB_COLOR + 2, EB_COLOR + 3, EB_COLOR + 4, EB_COLOR + 5, -1 },
         { EB_SIZE, EB_SIZE + 1, EB_SIZE + 2, -1 },
         { EB_UNDO, EB_REDO, EB_DELETE, -1 },
-        { EB_COPY, EB_SAVE, EB_CLOSE, -1 },
+        { EB_DRAG, EB_COPY, EB_SAVE, EB_CLOSE, -1 },
     };
     const int pad = static_cast<int>(6 * g.dpi), cell = static_cast<int>(34 * g.dpi), gap = static_cast<int>(12 * g.dpi);
     const RECT m = g.inplace.mon;
@@ -2392,6 +2398,13 @@ static void EditPress(int id) {
 static bool EditDown(int x, int y, bool dbl) {
     if (!g.edit) return false;
     const int btn = EditButtonAt(x, y);
+    if (btn == EB_DRAG) {
+        POINT pt{ x, y };
+        ClientToScreen(g.hwnd, &pt);
+        if (DragDetect(g.hwnd, pt)) DragOut();
+        else ShowToast(L"이 버튼을 누른 채로 폴더 · 메신저 · 메일 등에 끌어다 놓으면 이미지 사본이 전달됩니다.");
+        return true;
+    }
     if (btn >= 0) {
         EditPress(btn);
         return true;
@@ -2616,6 +2629,7 @@ static std::wstring EditButtonName(int id) {
     case EB_UNDO: return L"뒤로 · 실행 취소 (Ctrl+Z)";
     case EB_REDO: return L"앞으로 · 다시 실행 (Ctrl+Y)";
     case EB_DELETE: return L"선택한 항목 삭제 (Delete)";
+    case EB_DRAG: return L"끌어서 밖으로 사본 보내기";
     case EB_COPY: return g.inplace.on ? L"복사하고 닫기 (Ctrl+C)" : L"클립보드에 복사 (Ctrl+C)";
     case EB_SAVE: return g.inplace.on ? L"저장 · 폴더와 이름 고르기 (Ctrl+S)" : L"저장 (Ctrl+S)";
     case EB_CLOSE: return g.inplace.on ? L"캡처 취소 (Esc)" : L"편집 끝내기 (E)";
@@ -2698,7 +2712,7 @@ static void DrawEditBar() {
             }
             else annotate::Draw(EditGfx(), g.rt.Get(), g.brush.Get(), it);
         } else {
-            const wchar_t* glyph = b.id == EB_UNDO ? L"\xE7A7" : b.id == EB_REDO ? L"\xE7A6" : b.id == EB_DELETE ? L"\xE74D"
+            const wchar_t* glyph = b.id == EB_UNDO ? L"\xE7A7" : b.id == EB_REDO ? L"\xE7A6" : b.id == EB_DELETE ? L"\xE74D" : b.id == EB_DRAG ? L"\xE72D"
                                  : b.id == EB_COPY ? L"\xE8C8" : b.id == EB_SAVE ? L"\xE74E" : L"\xE711";
             DrawLabel(glyph, g.fontIcon.Get(), r, D2D1::ColorF(ink));
         }
@@ -2982,6 +2996,112 @@ static void InPlaceCancel() {
         if (MessageBoxW(g.hwnd, L"편집한 내용을 버리고 캡처를 취소할까요?", kAppName, MB_YESNO | MB_ICONQUESTION) != IDYES) return;
     }
     InPlaceEnd({});
+}
+
+// ---------------------------------------------------------------------------
+// Dragging a copy of the image out to other programs
+// ---------------------------------------------------------------------------
+// Empty if there is no temporary folder.
+static fs::path DragFolder() {
+    std::error_code ec;
+    const fs::path temp = fs::temp_directory_path(ec);
+    return ec || !temp.is_absolute() ? fs::path() : temp / L"BeetleView-drag";
+}
+
+// Receivers may read the file long after the drop (uploads), so copies are only removed after a day.
+static void CleanDragFolder(bool all) {
+    const fs::path dir = DragFolder();
+    if (dir.empty()) return;
+    std::error_code ec;
+    const auto old = fs::file_time_type::clock::now() - std::chrono::hours(24);
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code ec2;
+        const auto t = fs::last_write_time(it->path(), ec2);
+        if (all || (!ec2 && t < old)) fs::remove_all(it->path(), ec2);
+    }
+}
+
+// File to hand over: the one on disk if it is what the screen shows, else a PNG made for this drag.
+static std::wstring FileToDrag(bool& temporary) {
+    temporary = false;
+    const bool onDisk = !g.unsaved && g.fileIndex >= 0 && g.fileIndex < static_cast<int>(g.files.size());
+    if (onDisk && g.doc.Rev() == g.fileRev && GetFileAttributesW(g.files[g.fileIndex].c_str()) != INVALID_FILE_ATTRIBUTES)
+        return g.files[g.fileIndex];
+    ComPtr<IWICBitmapSource> src;
+    if (!CurrentImageSource(src)) return {};
+    CleanDragFolder(false);
+    if (DragFolder().empty()) return {};
+    temporary = true;
+    // A folder of its own keeps the name clean: no " (2)".
+    const fs::path dir = DragFolder() / std::to_wstring(GetTickCount64());
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    std::wstring name = onDisk ? fs::path(g.files[g.fileIndex]).stem().wstring() : TimestampName();
+    if (name.size() > 60) name.resize(60);  // the whole path must stay below MAX_PATH
+    while (!name.empty() && (IS_HIGH_SURROGATE(name.back()) || name.back() == L' ' || name.back() == L'.')) name.pop_back();
+    if (name.empty()) name = TimestampName();
+    const std::wstring path = (dir / (name + L".png")).wstring();
+    return SUCCEEDED(SaveImageFile(src.Get(), path)) ? path : std::wstring();
+}
+
+// Runs the drag while the mouse button is down. When editing on the screen, the window gets out of the way,
+// and a successful drop ends the capture.
+static void DragOut() {
+    EndTextEdit(true);
+    bool temporary = false;
+    const std::wstring path = FileToDrag(temporary);
+    const auto discard = [&] {
+        std::error_code ec;
+        if (temporary && !path.empty()) fs::remove_all(fs::path(path).parent_path(), ec);
+    };
+    PIDLIST_ABSOLUTE pidl = path.empty() ? nullptr : ILCreateFromPathW(path.c_str());
+    ComPtr<IShellItem> item;
+    ComPtr<IDataObject> data;
+    const bool ok = pidl && SUCCEEDED(SHCreateItemFromIDList(pidl, IID_PPV_ARGS(&item))) &&
+                    SUCCEEDED(item->BindToHandler(nullptr, BHID_DataObject, IID_PPV_ARGS(&data)));
+    ILFree(pidl);
+    if (!ok) {
+        discard();
+        ShowToast(L"내보낼 이미지를 만들지 못했습니다.");
+        return;
+    }
+    // Released while the file was being made: starting now would drop it at once on whatever is under the cursor.
+    if (GetAsyncKeyState(GetSystemMetrics(SM_SWAPBUTTON) ? VK_RBUTTON : VK_LBUTTON) >= 0) {
+        discard();
+        ShowToast(L"놓을 곳까지 마우스 버튼을 누른 채로 끌어 주세요.");
+        return;
+    }
+    g.hotButton = -1;
+    DWORD effect = DROPEFFECT_NONE;
+    HRESULT hr;
+    {
+        ModalScope modal;
+        DragAcceptFiles(g.hwnd, FALSE);  // dropping it back on ourselves means "never mind"
+        if (g.inplace.on) ShowWindow(g.hwnd, SW_HIDE);
+        hr = SHDoDragDrop(g.hwnd, data.Get(), nullptr, DROPEFFECT_COPY, &effect);
+        DragAcceptFiles(g.hwnd, TRUE);
+    }
+    // Releasing where nothing takes it also returns DRAGDROP_S_DROP, but without an effect.
+    const bool dropped = hr == DRAGDROP_S_DROP && effect != DROPEFFECT_NONE;
+    if (!dropped) discard();
+    if (g.inplace.on) {
+        if (dropped) {
+            InPlaceEnd({});
+        } else {
+            ShowWindow(g.hwnd, SW_SHOW);
+            SetForegroundWindow(g.hwnd);
+            SetFocus(g.hwnd);
+        }
+    }
+    if (dropped) ShowToast(L"이미지 사본을 보냈습니다: " + fs::path(path).filename().wstring());
+    Invalidate();
+}
+
+// True if the whole image is in view: there is nothing to move, so dragging it takes a copy out.
+static bool ImageFullyVisible() {
+    const RECT rc = ClientRect();
+    return g.offX >= -0.5f && g.offY >= EditBarHeight() - 0.5f && g.offX + g.imgW * g.scale <= rc.right + 0.5f &&
+           g.offY + g.imgH * g.scale <= rc.bottom - (HasMediaBar() ? BarHeight() : 0.0f) + 0.5f;
 }
 
 static void DrawInPlaceBackdrop() {
@@ -3598,6 +3718,8 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             g.dragStart = { x, y };
             g.dragOffX = g.offX;
             g.dragOffY = g.offY;
+            const D2D1_POINT_2F p = ToImage(x, y, false);
+            g.dragOutReady = !g.edit && g.errorText.empty() && ImageFullyVisible() && p.x >= 0 && p.y >= 0 && p.x < g.imgW && p.y < g.imgH;
             SetCapture(hwnd);
         }
         return 0;
@@ -3635,6 +3757,12 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         if (EditMove(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam))) return 0;
         if (g.seeking) {
             SeekToX(GET_X_LPARAM(lParam));
+        } else if (g.dragging && g.dragOutReady) {
+            if (std::abs(GET_X_LPARAM(lParam) - g.dragStart.x) > GetSystemMetrics(SM_CXDRAG) ||
+                std::abs(GET_Y_LPARAM(lParam) - g.dragStart.y) > GetSystemMetrics(SM_CYDRAG)) {
+                ReleaseCapture();  // also ends `dragging`
+                DragOut();
+            }
         } else if (g.dragging) {
             g.offX = g.dragOffX + (GET_X_LPARAM(lParam) - g.dragStart.x);
             g.offY = g.dragOffY + (GET_Y_LPARAM(lParam) - g.dragStart.y);
@@ -3973,7 +4101,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
         }
     }
 
-    if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return 1;
+    if (FAILED(OleInitialize(nullptr))) return 1;  // COM (apartment threaded) plus drag & drop
     MFStartup(MF_VERSION);
 
     D2D1_FACTORY_OPTIONS opts{};
@@ -4037,6 +4165,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     HWINEVENTHOOK fgHook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, OnForegroundChanged,
         0, 0, WINEVENT_OUTOFCONTEXT);
     RegisterCaptureHotkeys();
+    CleanDragFolder(false);
     if (HasRunEntry()) WriteRunEntry();  // keep the Run entry pointing at this exe (moved / reinstalled)
 
     if (argv) {
@@ -4053,7 +4182,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     if (fgHook) UnhookWinEvent(fgHook);
     g = App{};  // release COM objects before shutdown
     MFShutdown();
-    CoUninitialize();
+    OleUninitialize();
     if (instanceMutex) CloseHandle(instanceMutex);
     return 0;
 }
