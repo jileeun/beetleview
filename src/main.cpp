@@ -275,6 +275,8 @@ struct App {
     D2D1_POINT_2F cropAnchor{};
     int hotButton = -1;              // toolbar button under the mouse
     int hotTop = -1;                 // the same for the bar at the top
+    bool topPressed = false;         // the last click went to the bar at the top or closed the help
+    ULONGLONG helpClickAt = 0;       // when a click closed the help
     EditDrag editDrag = EditDrag::None;
     annotate::Item draft;            // shape being drawn
     int grip = 0;
@@ -762,7 +764,7 @@ static void ApplyVolume() {
 }
 
 static void LayoutVideo() {
-    if (g.kind != MediaKind::Video || !g.videoReady || !g.vidW || !g.vidH || g.showHelp) {  // the help would be behind it
+    if (g.kind != MediaKind::Video || !g.videoReady || !g.vidW || !g.vidH || g.showHelp || !g.errorText.empty()) {  // the help would be behind it
         ShowWindow(g.videoWnd, SW_HIDE);
         return;
     }
@@ -4212,14 +4214,17 @@ static bool InMediaBar(int y) {
 
 // A click in the bar at the top, or anywhere while the help is open. Returns false if it was neither.
 static bool TopBarDown(int x, int y, bool dbl) {
-    const bool inBar = InTopBar(y);
-    if (!inBar && !g.showHelp) return false;
-    if (dbl) return true;  // the first click did it
+    if (dbl && g.topPressed) return true;  // the first click did it
+    g.topPressed = g.showHelp || InTopBar(y);
+    if (!g.topPressed) return false;
     const int b = TopButtonAt(x, y);
     EndTextEdit(true);
     SetFocus(g.hwnd);
-    if (b == TB_HELP || !inBar) {
-        ShowHelp(!g.showHelp);
+    if (g.showHelp) {
+        g.helpClickAt = GetTickCount64();
+        ShowHelp(false);
+    } else if (b == TB_HELP) {
+        ShowHelp(true);
     } else if (b == TB_ABOUT) {
         PostMessageW(g.hwnd, WM_COMMAND, ID_ABOUT, 0);
     } else if (b == TB_MENU) {
@@ -4298,9 +4303,17 @@ static void OnKey(WPARAM vk) {
 }
 
 static LRESULT CALLBACK VideoWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    static bool pressed = false;
     switch (msg) {
-    case WM_LBUTTONUP: PostMessageW(GetParent(hwnd), WM_APP_VIDEO_CLICK, 0, 0); return 0;
-    case WM_LBUTTONDBLCLK: PostMessageW(GetParent(hwnd), WM_APP_VIDEO_DBLCLK, 0, 0); return 0;
+    case WM_LBUTTONDOWN: pressed = true; return 0;
+    case WM_LBUTTONUP:  // not if the press was on the help that covered the video
+        if (pressed) PostMessageW(GetParent(hwnd), WM_APP_VIDEO_CLICK, 0, 0);
+        pressed = false;
+        return 0;
+    case WM_LBUTTONDBLCLK:
+        pressed = true;
+        PostMessageW(GetParent(hwnd), WM_APP_VIDEO_DBLCLK, 0, 0);
+        return 0;
     default: return DefWindowProcW(hwnd, msg, wParam, lParam);
     }
 }
@@ -4470,6 +4483,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         else if (InTurnButton(GET_X_LPARAM(lParam))) Turn(1);
         return 0;
     case WM_APP_VIDEO_CLICK:
+        if (GetTickCount64() - g.helpClickAt < GetDoubleClickTime()) return 0;  // second half of a double click on the help
         TogglePlay();
         return 0;
     case WM_APP_VIDEO_DBLCLK:
