@@ -32,6 +32,7 @@
 #include "annotate.h"
 #include "capture.h"
 #include "duration.h"
+#include "hotkeys.h"
 #include "recorder.h"
 #include "theme.h"
 #include "trim.h"
@@ -392,8 +393,8 @@ static App g;
 
 // Marks a modal UI (dialog, message box, popup menu) as open; capture hotkeys are ignored meanwhile.
 struct ModalScope {
-    ModalScope() { ++g.modal; }
-    ~ModalScope() { --g.modal; }
+    ModalScope() { ++g.modal; hotkeys::LetThrough(true); }
+    ~ModalScope() { --g.modal; hotkeys::LetThrough(g.modal > 0); }
     ModalScope(const ModalScope&) = delete;
     ModalScope& operator=(const ModalScope&) = delete;
 };
@@ -2731,9 +2732,10 @@ static const HotkeyDef kHotkeys[] = {
     { 6, MOD_CONTROL | MOD_SHIFT | MOD_ALT, capture::Mode::Freehand, L"Ctrl+Shift+Alt+PrtSc" },
 };
 
-// Windows can open its own Snipping Tool with the plain PrtSc key. It gets the key first, and registering the hotkey
-// still succeeds, so this setting is the only sign of it.
+// Windows can open its own Snipping Tool with the plain PrtSc key. Unless our keyboard hook works, it gets the key
+// first, and registering the hotkey still succeeds, so this setting is the only sign of it.
 static bool WindowsTakesPrtSc() {
+    if (hotkeys::First()) return false;
     wchar_t app[128]{};
     DWORD len = ARRAYSIZE(app);
     if (FAILED(AssocQueryStringW(ASSOCF_INIT_IGNOREUNKNOWN, ASSOCSTR_FRIENDLYAPPNAME, L"ms-screenclip", nullptr, app, &len))) return false;  // not installed
@@ -2787,21 +2789,19 @@ static void HintPrtSc(std::wstring text = {}) {
 
 // Returns what to tell the user if some could not be registered. `plain`: PrtSc itself could.
 static std::wstring RegisterCaptureHotkeys(bool& plain) {
+    std::vector<hotkeys::Key> keys;
+    for (const auto& h : kHotkeys) keys.push_back({ h.id, h.mods });
     std::wstring failed;
     plain = true;
-    for (const auto& h : kHotkeys) {
-        if (!RegisterHotKey(g.hwnd, h.id, h.mods | MOD_NOREPEAT, VK_SNAPSHOT)) {
+    for (const int id : hotkeys::Start(g.hwnd, keys))
+        for (const auto& h : kHotkeys) {
+            if (h.id != id) continue;
             if (!failed.empty()) failed += L", ";
             failed += h.name;
             if (!h.mods) plain = false;
         }
-    }
     if (failed.empty()) return {};
     return L"다른 프로그램이 사용 중이라 캡처 단축키를 등록하지 못했습니다: " + failed + L"\n(우클릭 메뉴의 '화면 캡처'는 사용할 수 있습니다)";
-}
-
-static void UnregisterCaptureHotkeys() {
-    for (const auto& h : kHotkeys) UnregisterHotKey(g.hwnd, h.id);
 }
 
 // Waits while keeping the UI responsive. Returns false if the app is quitting meanwhile.
@@ -5814,11 +5814,13 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             Invalidate();
         }
         return 0;
-    case WM_HOTKEY:
+    case WM_HOTKEY: {
+        const int id = hotkeys::IdOf(wParam);
         if (g.modal > 0) return 0;  // don't hide the owner of an open dialog/menu or swap its image
         for (const auto& h : kHotkeys)
-            if (h.id == static_cast<int>(wParam)) DoCapture(h.mode, false);
+            if (h.id == id) DoCapture(h.mode, false);
         return 0;
+    }
     case WM_CONTEXTMENU: {
         if (g.inplace.on) return 0;
         POINT pt{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
@@ -5855,10 +5857,12 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
     case WM_ENTERSIZEMOVE:
     case WM_ENTERMENULOOP:
         ++g.modal;
+        hotkeys::LetThrough(true);
         break;
     case WM_EXITSIZEMOVE:
     case WM_EXITMENULOOP:
         if (g.modal > 0) --g.modal;
+        hotkeys::LetThrough(g.modal > 0);
         break;
     case WM_COPYDATA: {  // a second BeetleView instance forwarded a file to open
         auto* cds = reinterpret_cast<COPYDATASTRUCT*>(lParam);
@@ -5990,7 +5994,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 recorder::Finish(r);
             }
             TrayRemove();
-            UnregisterCaptureHotkeys();
+            hotkeys::Stop();
             ShutdownBlockReasonDestroy(hwnd);
             if (lParam & ENDSESSION_CLOSEAPP) DestroyWindow(hwnd);
         } else {  // cancelled: keep running
@@ -6019,7 +6023,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
     case WM_DESTROY:
         CancelTrim();
         TrayRemove();
-        UnregisterCaptureHotkeys();
+        hotkeys::Stop();
         CloseMedia();
         PostQuitMessage(0);
         return 0;

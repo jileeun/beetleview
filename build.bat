@@ -27,7 +27,7 @@ if errorlevel 1 exit /b 1
 
 cl /nologo /std:c++17 /EHsc /W4 /permissive- /utf-8 %OPT% ^
    /DUNICODE /D_UNICODE ^
-   src\main.cpp src\capture.cpp src\recorder.cpp src\annotate.cpp src\duration.cpp src\trim.cpp build\beetleview.res ^
+   src\main.cpp src\capture.cpp src\recorder.cpp src\annotate.cpp src\duration.cpp src\hotkeys.cpp src\trim.cpp build\beetleview.res ^
    /Fo"build\\" /Fd"build\\" /Fe"build\BeetleView.exe" ^
    /link /SUBSYSTEM:WINDOWS
 if errorlevel 1 exit /b 1
