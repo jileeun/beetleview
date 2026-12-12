@@ -19,6 +19,7 @@ std::wstring Short(int seconds);   // "1h20m30s"
 // when it is cancelled; extra(seconds) adds to the explanation. The length must be longer than minimum(). It is left out of screen recordings.
 void Ask(const RECT& near, int current, std::function<int()> minimum, std::function<void(int)> done,
          std::function<std::wstring(int)> extra = nullptr);
+bool IsOpen();
 void Dismiss();  // closes the window without calling `done`
 
 }  // namespace duration

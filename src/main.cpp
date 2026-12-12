@@ -3871,6 +3871,8 @@ static void BeginRecording(const RECT& area, bool gif, bool restore) {
 
     std::wstring path = NewTimestampPath(g.set.recordFolder, gif ? L".gif" : L".mp4");
     if (!recorder::Begin(area, ro, path, g.hwnd, WM_APP_REC_DONE)) return fail(L"녹화를 시작하지 못했습니다.");
+    // Hidden for the recording: its sound would be recorded with nothing to see and no way to stop it.
+    if (g.kind == MediaKind::Video && g.engine && !g.engine->IsPaused() && !IsWindowVisible(g.hwnd)) g.engine->Pause();
 }
 
 // The recorder posted WM_APP_REC_DONE: collect the result and show the recording.
@@ -3883,6 +3885,7 @@ static void OnRecordingDone() {
     if (r.opt.systemSound != g.recStarted.systemSound) g.set.recSound = r.opt.systemSound;
     if (r.opt.microphone != g.recStarted.microphone) g.set.recMic = r.opt.microphone;
     SaveSettings();
+    if (r.noSound) g.recNotes += L"\n(이 PC에서 소리를 압축하지 못해 영상만 녹화했습니다)";
     if (r.systemFailed) g.recNotes += L"\n(PC 소리를 녹음하지 못했습니다: 소리 출력 장치를 확인하세요)";
     if (r.microphoneFailed) g.recNotes += L"\n(마이크를 사용할 수 없었습니다: 연결과 Windows 설정 → 개인 정보 → 마이크를 확인하세요)";
     if (r.hr == E_ABORT) {

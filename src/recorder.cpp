@@ -157,8 +157,28 @@ struct Mp4Writer {
     DWORD stream = 0, audio = 0;
     UINT W = 0, H = 0;
     LONGLONG frameDur = 0, last = -1;
+    bool sound = false;  // has a sound track
 
-    HRESULT Open(const std::wstring& path, UINT width, UINT height, UINT fps, bool hardware) {
+    // Tries the hardware encoder first (if wanted): some reject the size. A PC without a working AAC encoder still
+    // gets the picture.
+    HRESULT OpenAny(const std::wstring& path, UINT width, UINT height, UINT fps, bool& hardware) {
+        const bool tryHardware = hardware;
+        HRESULT hr = E_FAIL;
+        for (const bool withSound : { true, false })
+            for (const bool hw : { true, false }) {
+                if (hw && !tryHardware) continue;
+                hardware = hw;
+                hr = Open(path, width, height, fps, hw, withSound);
+                if (SUCCEEDED(hr)) return hr;
+                Abandon();
+                *this = Mp4Writer{};
+                DeleteFileW(path.c_str());
+            }
+        return hr;
+    }
+
+    HRESULT Open(const std::wstring& path, UINT width, UINT height, UINT fps, bool hardware, bool withSound) {
+        sound = withSound;
         W = width;
         H = height;
         frameDur = 10000000LL / fps;
@@ -188,6 +208,7 @@ struct Mp4Writer {
         in->SetUINT32(MF_MT_DEFAULT_STRIDE, W * 4);  // positive stride = top-down rows
         RHR(w->SetInputMediaType(stream, in.Get(), nullptr));
 
+        if (!sound) return w->BeginWriting();
         // The sound track is always there (silent while both sources are off), so they can be switched on later.
         ComPtr<IMFMediaType> aac, pcm;
         RHR(MFCreateMediaType(&aac));
@@ -213,7 +234,7 @@ struct Mp4Writer {
     // Interleaved stereo starting at frame `at` of the recording.
     HRESULT WriteAudio(const std::vector<int16_t>& px, LONGLONG at) {
         const DWORD size = static_cast<DWORD>(px.size() * 2);
-        if (!size) return S_OK;
+        if (!size || !sound) return S_OK;
         ComPtr<IMFMediaBuffer> buf;
         RHR(MFCreateMemoryBuffer(size, &buf));
         BYTE* p = nullptr;
@@ -382,6 +403,7 @@ struct Session {
     std::atomic<bool> paused{ false };
     std::atomic<long long> recordedMs{ 0 };
     std::atomic<int> stopAfter{ 0 };       // seconds, 0 = never
+    std::atomic<bool> noSound{ false };    // the file has no sound track: no encoder
     std::atomic<bool> finishing{ false };  // the worker is closing the file
     AudioMixer audio;
     std::atomic<bool> live{ false };  // first frame written (encoder start-up can take a few seconds)
@@ -422,14 +444,9 @@ void Worker(Session* ss) {
     if (SUCCEEDED(hr)) {
         if (mp4) {
             const UINT w = static_cast<UINT>(Width(area)) & ~1u, h = static_cast<UINT>(Height(area)) & ~1u;
-            hr = mw.Open(ss->path, w, h, fps, true);
-            if (FAILED(hr)) {  // some hardware encoders reject the size: retry with the software encoder
-                mw.Abandon();
-                DeleteFileW(ss->path.c_str());
-                hr = mw.Open(ss->path, w, h, fps, false);
-            } else {
-                usedHardware = true;
-            }
+            usedHardware = true;
+            hr = mw.OpenAny(ss->path, w, h, fps, usedHardware);
+            ss->noSound = SUCCEEDED(hr) && !mw.sound;
         } else {
             hr = gw.Open(ss->path, Width(area), Height(area));
         }
@@ -462,17 +479,34 @@ void Worker(Session* ss) {
         const auto writeAudio = [&](LONGLONG upTo) -> HRESULT {
             const LONGLONG at = ss->audio.Written();
             if (upTo <= at) return S_OK;
-            ss->audio.Take(upTo, pcm);
-            return mw.WriteAudio(pcm, at);
+            for (LONGLONG from = at; from < upTo; from = ss->audio.Written()) {  // in pieces, if it was held up for long
+                ss->audio.Take(std::min(upTo, from + kAudioRate), pcm);
+                RHR(mw.WriteAudio(pcm, from));
+            }
+            return S_OK;
         };
+        const auto elapsed = [&](LONGLONG at) { return (at - start - pausedTotal) * 10000000LL / freq; };
+        ss->audio.Resync();  // what came before doesn't count
+        LONGLONG lastLoop = start;
         for (;;) {
             if (WaitForSingleObject(ss->stopEvt, 0) == WAIT_OBJECT_0) break;
             LONGLONG now = Qpc();
+            const LONGLONG held = now - lastLoop;
+            lastLoop = now;
+            if (held > 10 * freq && lastT >= 0 && !wasPaused) {  // the PC was asleep: like a pause
+                pausedTotal += held;
+                next = now;
+                if (mp4) {
+                    ss->audio.Discard();
+                    ss->audio.Resync();
+                    audioFrom = frameAt(elapsed(now));
+                }
+            }
             if (ss->paused) {
                 if (!wasPaused) {
                     wasPaused = true;
                     pauseStart = now;
-                    if (mp4) ss->audio.Collect(origin(), audioFrom, frameAt((now - start - pausedTotal) * 10000000LL / freq));
+                    if (mp4) ss->audio.Collect(origin(), audioFrom, frameAt(elapsed(now)));
                 }
                 if (mp4) ss->audio.Discard();
                 WaitForSingleObject(ss->stopEvt, 20);
@@ -485,10 +519,10 @@ void Worker(Session* ss) {
                 if (mp4) {
                     ss->audio.Discard();
                     ss->audio.Resync();
-                    audioFrom = frameAt((now - start - pausedTotal) * 10000000LL / freq);
+                    audioFrom = frameAt(elapsed(now));
                 }
             }
-            const LONGLONG t = (now - start - pausedTotal) * 10000000LL / freq;
+            const LONGLONG t = elapsed(now);
             const int limit = ss->stopAfter;
             if (limit > 0 && t >= limit * 10000000LL) break;  // the timer
             grab.Grab(area, ss->opt.cursor, ss->opt.clicks);
@@ -500,11 +534,12 @@ void Worker(Session* ss) {
                 mw.Abandon();
                 mw = Mp4Writer{};
                 DeleteFileW(ss->path.c_str());
-                hr = mw.Open(ss->path, static_cast<UINT>(Width(area)) & ~1u, static_cast<UINT>(Height(area)) & ~1u, fps, false);
+                hr = mw.OpenAny(ss->path, static_cast<UINT>(Width(area)) & ~1u, static_cast<UINT>(Height(area)) & ~1u, fps, usedHardware);
+                ss->noSound = SUCCEEDED(hr) && !mw.sound;
                 if (SUCCEEDED(hr)) hr = mw.Write(grab.bits, grab.w, t);
             }
             if (SUCCEEDED(hr) && mp4) {
-                ss->audio.Collect(origin(), audioFrom, frameAt(t) + kAudioRate);
+                ss->audio.Collect(origin(), audioFrom, frameAt(elapsed(Qpc())) + kAudioRate);  // writing may have taken long
                 hr = writeAudio(frameAt(t) - kAudioDelay);
             }
             if (FAILED(hr)) break;
@@ -582,7 +617,7 @@ std::vector<Button> Buttons() {
     add(B_STOP, Px(76));
     add(B_MAIN, Px(112));
     add(B_TIMER, Px(34));
-    if (s->opt.format == Format::Mp4) {  // a GIF has no sound
+    if (s->opt.format == Format::Mp4 && !s->noSound) {  // a GIF has none
         add(B_MIC, Px(34));
         add(B_SYSTEM, Px(34));
     }
@@ -836,7 +871,8 @@ void TimerMenu() {
     const UINT cmd = static_cast<UINT>(TrackPopupMenuEx(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_VERTICAL, at.left, at.bottom, bar, &avoid));
     DestroyMenu(m);
     if (!s || s != before) return;  // the recording ended meanwhile
-    s->inMenu = s->holdCount = false;
+    s->inMenu = false;
+    s->holdCount = duration::IsOpen();  // still typing there
     if (fg && cmd != CMD_ASK) SetForegroundWindow(fg);  // back to the recorded app
     if (s->state == State::Stopping || s->finishing) return;
     if (cmd == CMD_OFF) s->stopAfter = 0;
@@ -997,7 +1033,7 @@ POINT BarPosition(int w, int h) {
     if (y + h > work.bottom) y = s->area.top - gap - h;
     if (y < work.top) {
         y = std::max(s->area.top, work.top) + gap;
-        x = std::min(s->area.right, work.right) - w - gap;
+        x = std::clamp(static_cast<int>(std::min(s->area.right, work.right)) - w - gap, lo, hi);
     }
     return { x, y };
 }
@@ -1147,6 +1183,7 @@ bool Finish(Result& out) {
     out.path = s->path;
     out.seconds = s->seconds;
     out.opt = s->opt;
+    out.noSound = s->noSound && (s->audio.system.on || s->audio.mic.on);
     out.systemFailed = s->audio.system.on && !s->audio.system.heard && s->audio.system.state == AudioState::Failed;
     out.microphoneFailed = s->audio.mic.on && !s->audio.mic.heard && s->audio.mic.state == AudioState::Failed;
     delete s;

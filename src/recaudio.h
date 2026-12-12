@@ -11,7 +11,10 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
+#include <memory>
 #include <string>
+#include <system_error>
+#include <thread>
 #include <vector>
 
 namespace recorder {
@@ -19,6 +22,16 @@ namespace recorder {
 constexpr int kAudioRate = 48000;
 
 enum class AudioState { Off, Ok, Failed };
+
+// A device being opened on a thread of its own: that can take seconds (Bluetooth), and the video must not wait.
+struct AudioOpening {
+    Microsoft::WRL::ComPtr<IAudioClient> client;
+    Microsoft::WRL::ComPtr<IAudioCaptureClient> capture;
+    std::wstring id;
+    bool same = false;  // the default device is still the one in use
+    HRESULT hr = E_FAIL;
+    std::atomic<bool> done{ false };
+};
 
 // One device. Opened only while it is switched on, so the microphone isn't in use otherwise.
 struct AudioSource {
@@ -31,7 +44,8 @@ struct AudioSource {
     Microsoft::WRL::ComPtr<IAudioClient> client;
     Microsoft::WRL::ComPtr<IAudioCaptureClient> capture;
     std::wstring id;
-    ULONGLONG checkAt = 0;
+    std::shared_ptr<AudioOpening> opening;
+    ULONGLONG checkAt = 0, adjustAt = 0;
     LONGLONG next = -1;               // where the next packet belongs, in frames of the recording (-1: by its time)
 
     void Close() {
@@ -53,7 +67,8 @@ public:
     void Close() {
         system.Close();
         mic.Close();
-        devices_.Reset();
+        system.opening.reset();
+        mic.opening.reset();
     }
 
     // Takes in what has arrived. `origin` is the time (100 ns, performance counter) of the recording's start,
@@ -80,20 +95,30 @@ public:
     }
 
 private:
-    Microsoft::WRL::ComPtr<IMMDeviceEnumerator> devices_;
     std::vector<int32_t> mix_;  // interleaved stereo, starting at frame base_
     LONGLONG base_ = 0;
 
-    static std::wstring DeviceId(IMMDevice* d) {
-        LPWSTR p = nullptr;
-        std::wstring s;
-        if (SUCCEEDED(d->GetId(&p)) && p) s = p;
-        CoTaskMemFree(p);
-        return s;
+    // Performance counter in 100 ns, as the devices count it.
+    static LONGLONG Now() {
+        LARGE_INTEGER c, f;
+        QueryPerformanceCounter(&c);
+        QueryPerformanceFrequency(&f);
+        return c.QuadPart / f.QuadPart * 10000000LL + c.QuadPart % f.QuadPart * 10000000LL / f.QuadPart;
     }
 
-    HRESULT Open(AudioSource& a, IMMDevice* dev) {
-        HRESULT hr = dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, &a.client);
+    static HRESULT Open(AudioOpening& o, bool loopback, const std::wstring& current) {
+        Microsoft::WRL::ComPtr<IMMDeviceEnumerator> devices;
+        Microsoft::WRL::ComPtr<IMMDevice> dev;
+        HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&devices));
+        if (SUCCEEDED(hr)) hr = devices->GetDefaultAudioEndpoint(loopback ? eRender : eCapture, eConsole, &dev);
+        if (FAILED(hr)) return hr;
+        LPWSTR id = nullptr;
+        if (SUCCEEDED(dev->GetId(&id)) && id) o.id = id;
+        CoTaskMemFree(id);
+        o.same = !current.empty() && o.id == current;
+        if (o.same) return S_OK;
+
+        hr = dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, &o.client);
         if (FAILED(hr)) return hr;
         WAVEFORMATEX f{};
         f.wFormatTag = WAVE_FORMAT_PCM;
@@ -103,11 +128,11 @@ private:
         f.nBlockAlign = 4;
         f.nAvgBytesPerSec = kAudioRate * 4;
         const DWORD flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY |
-                            (a.loopback ? AUDCLNT_STREAMFLAGS_LOOPBACK : 0);
-        // Two seconds of buffer, in case the video encoder holds up the thread.
-        hr = a.client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 20000000, 0, &f, nullptr);
-        if (SUCCEEDED(hr)) hr = a.client->GetService(IID_PPV_ARGS(&a.capture));
-        if (SUCCEEDED(hr)) hr = a.client->Start();
+                            (loopback ? AUDCLNT_STREAMFLAGS_LOOPBACK : 0);
+        // Two seconds of buffer, in case the video encoder holds up the worker thread.
+        hr = o.client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 20000000, 0, &f, nullptr);
+        if (SUCCEEDED(hr)) hr = o.client->GetService(IID_PPV_ARGS(&o.capture));
+        if (SUCCEEDED(hr)) hr = o.client->Start();
         return hr;
     }
 
@@ -115,26 +140,55 @@ private:
     void Update(AudioSource& a) {
         if (!a.on) {
             if (a.client) a.Close();
+            a.opening.reset();  // if it is still at it, the thread drops what it opened
             a.state = AudioState::Off;
             a.checkAt = 0;
             return;
         }
         const ULONGLONG now = GetTickCount64();
-        if (now < a.checkAt) return;
-        a.checkAt = now + 2000;
-        Microsoft::WRL::ComPtr<IMMDevice> dev;
-        HRESULT hr = devices_ ? S_OK : CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&devices_));
-        if (SUCCEEDED(hr)) hr = devices_->GetDefaultAudioEndpoint(a.loopback ? eRender : eCapture, eConsole, &dev);
-        if (SUCCEEDED(hr)) {
-            const std::wstring id = DeviceId(dev.Get());
-            if (a.client && id == a.id) return;
+        if (a.opening) {
+            if (!a.opening->done) return;
+            const std::shared_ptr<AudioOpening> o = std::move(a.opening);
+            a.opening.reset();
+            a.checkAt = now + 2000;
+            if (SUCCEEDED(o->hr) && o->same && a.client) return;
             a.Close();
-            a.id = id;
-            hr = Open(a, dev.Get());
+            if (SUCCEEDED(o->hr) && !o->same) {
+                a.client = o->client;
+                a.capture = o->capture;
+                a.id = o->id;
+                a.heard = true;
+                a.state = AudioState::Ok;
+            } else {
+                a.state = AudioState::Failed;
+            }
+            return;
         }
-        if (FAILED(hr)) a.Close();
-        else a.heard = true;
-        a.state = SUCCEEDED(hr) ? AudioState::Ok : AudioState::Failed;
+        if (now < a.checkAt) return;
+        auto o = std::make_shared<AudioOpening>();
+        a.opening = o;
+        try {
+            std::thread([o, loopback = a.loopback, current = a.client ? a.id : std::wstring()]() mutable {
+                const bool com = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
+                o->hr = Open(*o, loopback, current);
+                o->done = true;
+                o.reset();  // before CoUninitialize, in case nobody wants it any more
+                if (com) CoUninitialize();
+            }).detach();
+        } catch (const std::system_error&) {
+            o->done = true;
+        }
+    }
+
+    // Adds `n` frames to the mix at frame `at` of the recording, as far as they lie within [first, end).
+    void Add(const int16_t* px, LONGLONG at, LONGLONG n, LONGLONG first, LONGLONG end) {
+        const LONGLONG from = std::max(at, first), to = std::min(at + n, end);
+        if (from >= to) return;
+        const size_t need = static_cast<size_t>(to - base_) * 2;
+        if (mix_.size() < need) mix_.resize(need, 0);
+        const int16_t* src = px + (from - at) * 2;
+        int32_t* dst = mix_.data() + (from - base_) * 2;
+        for (LONGLONG i = 0; i < (to - from) * 2; ++i) dst[i] += src[i];
     }
 
     void Collect(AudioSource& a, LONGLONG origin, LONGLONG first, LONGLONG end) {
@@ -157,27 +211,33 @@ private:
             }
             if (hr == AUDCLNT_S_BUFFER_EMPTY) break;
             const int16_t* px = (flags & AUDCLNT_BUFFERFLAGS_SILENT) ? nullptr : reinterpret_cast<const int16_t*>(data);
-            if (!(flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR) || a.next < 0) {
-                // Packets normally follow each other without a gap. The device's clock differs slightly from ours:
-                // correct that a frame at a time, which can't be heard. A real gap shows as a bigger difference.
-                const LONGLONG at = (static_cast<LONGLONG>(time) - origin) * (kAudioRate / 100) / 100000;
+            // Packets normally follow each other without a gap. The device's clock differs slightly from ours: correct
+            // that now and then by leaving out or repeating a single frame, which can't be heard. A real gap shows as
+            // a bigger difference. Some drivers give no usable time: then it only counts from the arrival of the first.
+            const bool timed = !(flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR);
+            int skip = 0;
+            if (timed || a.next < 0) {
+                const LONGLONG when = timed ? static_cast<LONGLONG>(time) : Now() - frames * 10000000LL / kAudioRate;
+                const LONGLONG at = (when - origin) * (kAudioRate / 100) / 100000;
                 const LONGLONG off = at - a.next;
-                if (a.next < 0 || std::llabs(off) > kAudioRate / 20) a.next = at;
-                else if (off > kAudioRate / 400) ++a.next;
-                else if (off < -kAudioRate / 400) --a.next;
+                const ULONGLONG tick = GetTickCount64();
+                if (a.next < 0 || std::llabs(off) > kAudioRate / 20) {
+                    a.next = at;
+                } else if (std::llabs(off) > kAudioRate / 200 && tick >= a.adjustAt) {
+                    a.adjustAt = tick + 100;
+                    if (off < 0) {
+                        skip = 1;
+                    } else {
+                        if (px) Add(px, a.next, 1, first, end);
+                        ++a.next;
+                    }
+                }
             }
             if (px) {
                 for (UINT32 i = 0; i < frames * 2; ++i) peak = std::max(peak, std::abs(static_cast<int>(px[i])));
-                const LONGLONG from = std::max(a.next, first), to = std::min(a.next + frames, end);
-                if (from < to) {
-                    const size_t need = static_cast<size_t>(to - base_) * 2;
-                    if (mix_.size() < need) mix_.resize(need, 0);
-                    const int16_t* src = px + (from - a.next) * 2;
-                    int32_t* dst = mix_.data() + (from - base_) * 2;
-                    for (LONGLONG i = 0; i < (to - from) * 2; ++i) dst[i] += src[i];
-                }
+                Add(px + skip * 2, a.next, static_cast<LONGLONG>(frames) - skip, first, end);
             }
-            a.next += frames;
+            a.next += static_cast<LONGLONG>(frames) - skip;
             a.capture->ReleaseBuffer(frames);
         }
         a.level = std::max(peak, a.level * 3 / 4);

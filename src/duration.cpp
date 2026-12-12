@@ -190,6 +190,8 @@ LRESULT CALLBACK Proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
 }  // namespace
 
+bool IsOpen() { return wnd != nullptr; }
+
 void Dismiss() {
     if (!wnd) return;
     HWND h = wnd;

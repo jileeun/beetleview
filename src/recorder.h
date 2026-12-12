@@ -27,6 +27,7 @@ struct Result {
     std::wstring path;
     double seconds = 0;       // recorded length (pauses excluded)
     Options opt;              // as chosen in the control bar before the recording started
+    bool noSound = false;     // sound was wanted, but the PC can't encode it
     bool systemFailed = false, microphoneFailed = false;  // switched on, but the device never worked
 };
 
