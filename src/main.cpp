@@ -31,6 +31,7 @@
 
 #include "annotate.h"
 #include "capture.h"
+#include "duration.h"
 #include "recorder.h"
 #include "theme.h"
 #include "version.h"
@@ -104,11 +105,14 @@ enum : UINT {
     ID_DEFAULT_APP, ID_UNREGISTER_TYPES,
     ID_EDIT, ID_OPT_EDIT, ID_SAVE_EDITS, ID_REVEAL,
     ID_ROTATE_LEFT, ID_ROTATE_RIGHT,
+    ID_REC_SOUND, ID_REC_MIC, ID_REC_LIMIT_OFF, ID_REC_LIMIT_ASK,
     ID_DELAY_BASE = 200,   // + index into kDelays
     ID_FIXED_BASE = 220,   // + index into kFixedSizes
     ID_FPS_BASE = 240,     // + index into kFps
+    ID_LIMIT_BASE = 260,   // + index into kLimits
 };
 
+static const int kLimits[] = { 60, 300, 600, 1800, 3600, 7200 };  // recording timer, seconds
 static const int kDelays[] = { 0, 3, 5, 10 };
 static const int kFps[] = { 10, 15, 24, 30, 60 };
 static const SIZE kFixedSizes[] = { { 320, 240 }, { 640, 480 }, { 800, 600 }, { 1024, 768 }, { 1280, 720 }, { 1920, 1080 } };
@@ -129,6 +133,8 @@ struct Settings {
     bool recCursor = true;
     bool recClicks = true;
     bool recCountdown = true;
+    bool recSound = true, recMic = false;
+    int recLimit = 0;                // seconds after which a recording ends by itself (0 = never)
     std::wstring recordFolder;
     // Tray
     bool trayOnClose = true;         // the close button hides to the tray instead of quitting
@@ -316,6 +322,7 @@ struct App {
     bool trayAdded = false;
     int trayRetries = 0;
     std::wstring balloonFile;        // a click on the balloon shows this file in its folder
+    recorder::Options recStarted;    // how the current recording was started
     std::wstring pendingBalloon;     // shown once the tray icon exists
     ULONGLONG pendingSince = 0;
     bool fromTray = false;           // running a command of the tray menu
@@ -1502,6 +1509,9 @@ static void LoadSettings() {
     s.recCursor = RegReadDword(L"RecordCursor", 1) != 0;
     s.recClicks = RegReadDword(L"RecordClicks", 1) != 0;
     s.recCountdown = RegReadDword(L"RecordCountdown", 1) != 0;
+    s.recSound = RegReadDword(L"RecordSystemSound", 1) != 0;
+    s.recMic = RegReadDword(L"RecordMicrophone", 0) != 0;
+    s.recLimit = std::clamp(static_cast<int>(RegReadDword(L"RecordTimer", 0)), 0, duration::kMax);
     s.trayOnClose = RegReadDword(L"TrayOnClose", 1) != 0;
     s.editAfterCapture = RegReadDword(L"EditAfterCapture", 1) != 0;
     s.editColor = std::clamp(static_cast<int>(RegReadDword(L"EditColor", 0)), 0, 5);
@@ -1527,6 +1537,9 @@ static void SaveSettings() {
     RegWriteDword(L"RecordCursor", s.recCursor);
     RegWriteDword(L"RecordClicks", s.recClicks);
     RegWriteDword(L"RecordCountdown", s.recCountdown);
+    RegWriteDword(L"RecordSystemSound", s.recSound);
+    RegWriteDword(L"RecordMicrophone", s.recMic);
+    RegWriteDword(L"RecordTimer", static_cast<DWORD>(s.recLimit));
     RegWriteString(L"RecordFolder", s.recordFolder);
     RegWriteDword(L"TrayOnClose", s.trayOnClose);
     RegWriteDword(L"TrayHintShown", s.trayHintShown);
@@ -3847,6 +3860,10 @@ static void BeginRecording(const RECT& area, bool gif, bool restore) {
     ro.cursor = g.set.recCursor;
     ro.clicks = g.set.recClicks;
     ro.countdown = g.set.recCountdown;
+    ro.systemSound = g.set.recSound;
+    ro.microphone = g.set.recMic;
+    ro.stopAfter = g.set.recLimit;
+    g.recStarted = ro;
     const int w = area.right - area.left, h = area.bottom - area.top;
     if (w < 16 || h < 16) return fail(L"녹화 영역이 너무 작습니다 (최소 16 × 16).");
     if (!gif && !recorder::Mp4SizeOk(w, h))
@@ -3854,6 +3871,8 @@ static void BeginRecording(const RECT& area, bool gif, bool restore) {
 
     std::wstring path = NewTimestampPath(g.set.recordFolder, gif ? L".gif" : L".mp4");
     if (!recorder::Begin(area, ro, path, g.hwnd, WM_APP_REC_DONE)) return fail(L"녹화를 시작하지 못했습니다.");
+    // Hidden for the recording: its sound would be recorded with nothing to see and no way to stop it.
+    if (g.kind == MediaKind::Video && g.engine && !g.engine->IsPaused() && !IsWindowVisible(g.hwnd)) g.engine->Pause();
 }
 
 // The recorder posted WM_APP_REC_DONE: collect the result and show the recording.
@@ -3861,6 +3880,14 @@ static void OnRecordingDone() {
     recorder::Result r;
     if (!recorder::Finish(r)) return;
     RestoreAfterRecording();
+    // Keep what was switched in the control bar (the options menu may have changed the settings, too).
+    if (r.opt.countdown != g.recStarted.countdown) g.set.recCountdown = r.opt.countdown;
+    if (r.opt.systemSound != g.recStarted.systemSound) g.set.recSound = r.opt.systemSound;
+    if (r.opt.microphone != g.recStarted.microphone) g.set.recMic = r.opt.microphone;
+    SaveSettings();
+    if (r.noSound) g.recNotes += L"\n(이 PC에서 소리를 압축하지 못해 영상만 녹화했습니다)";
+    if (r.systemFailed) g.recNotes += L"\n(PC 소리를 녹음하지 못했습니다: 소리 출력 장치를 확인하세요)";
+    if (r.microphoneFailed) g.recNotes += L"\n(마이크를 사용할 수 없었습니다: 연결과 Windows 설정 → 개인 정보 → 마이크를 확인하세요)";
     if (r.hr == E_ABORT) {
         ShowToast(L"녹화를 취소했습니다." + g.recNotes);
         g.recNotes.clear();
@@ -3919,6 +3946,23 @@ static void ShowContextMenu(POINT pt, bool tray = false) {
     AppendMenuW(recOpt, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(recOpt, MF_STRING | (g.set.recCursor ? MF_CHECKED : 0), ID_REC_CURSOR, L"마우스 커서 포함");
     AppendMenuW(recOpt, MF_STRING | (g.set.recClicks ? MF_CHECKED : 0), ID_REC_CLICKS, L"마우스 클릭 강조");
+    AppendMenuW(recOpt, MF_SEPARATOR, 0, nullptr);
+    const UINT noSound = g.set.recGif ? MF_GRAYED : 0;  // a GIF has none
+    AppendMenuW(recOpt, MF_STRING | noSound | (g.set.recSound ? MF_CHECKED : 0), ID_REC_SOUND, L"PC 소리 녹음");
+    AppendMenuW(recOpt, MF_STRING | noSound | (g.set.recMic ? MF_CHECKED : 0), ID_REC_MIC, L"마이크 녹음");
+    AppendMenuW(recOpt, MF_SEPARATOR, 0, nullptr);
+    HMENU limit = CreatePopupMenu();
+    bool listed = g.set.recLimit == 0;
+    AppendMenuW(limit, MF_STRING | (listed ? MF_CHECKED : 0), ID_REC_LIMIT_OFF, L"자동 종료 안 함");
+    for (int i = 0; i < static_cast<int>(ARRAYSIZE(kLimits)); ++i) {
+        const bool cur = g.set.recLimit == kLimits[i];
+        listed = listed || cur;
+        AppendMenuW(limit, MF_STRING | (cur ? MF_CHECKED : 0), ID_LIMIT_BASE + i, (duration::Format(kLimits[i]) + L" 녹화 후 종료").c_str());
+    }
+    AppendMenuW(limit, MF_STRING | (listed ? 0 : MF_CHECKED), ID_REC_LIMIT_ASK,
+        listed ? L"직접 입력 (예: 1h20m30s)..." : (L"직접 입력: " + duration::Short(g.set.recLimit) + L"...").c_str());
+    AppendMenuW(recOpt, MF_POPUP, reinterpret_cast<UINT_PTR>(limit),
+        g.set.recLimit ? (L"녹화 타이머 (" + duration::Short(g.set.recLimit) + L")").c_str() : L"녹화 타이머 (꺼짐)");
     AppendMenuW(recOpt, MF_STRING | (g.set.recCountdown ? MF_CHECKED : 0), ID_REC_COUNTDOWN, L"시작 전 카운트다운 (3초)");
     AppendMenuW(recOpt, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(recOpt, MF_STRING, ID_REC_OPEN_FOLDER, L"녹화 폴더 열기");
@@ -4074,6 +4118,11 @@ static void RevealFile(const std::wstring& path) {
 }
 
 static void OnCommand(UINT id) {
+    if (id >= ID_LIMIT_BASE && id < ID_LIMIT_BASE + ARRAYSIZE(kLimits)) {
+        g.set.recLimit = kLimits[id - ID_LIMIT_BASE];
+        SaveSettings();
+        return;
+    }
     if (id >= ID_DELAY_BASE && id < ID_DELAY_BASE + ARRAYSIZE(kDelays)) {
         g.set.delaySec = kDelays[id - ID_DELAY_BASE];
         SaveSettings();
@@ -4103,6 +4152,20 @@ static void OnCommand(UINT id) {
     case ID_REC_CURSOR: g.set.recCursor = !g.set.recCursor; SaveSettings(); break;
     case ID_REC_CLICKS: g.set.recClicks = !g.set.recClicks; SaveSettings(); break;
     case ID_REC_COUNTDOWN: g.set.recCountdown = !g.set.recCountdown; SaveSettings(); break;
+    case ID_REC_SOUND: g.set.recSound = !g.set.recSound; SaveSettings(); break;
+    case ID_REC_MIC: g.set.recMic = !g.set.recMic; SaveSettings(); break;
+    case ID_REC_LIMIT_OFF: g.set.recLimit = 0; SaveSettings(); break;
+    case ID_REC_LIMIT_ASK: {
+        POINT pt{};
+        GetCursorPos(&pt);
+        duration::Ask({ pt.x, pt.y, pt.x + 1, pt.y + 1 }, g.set.recLimit, nullptr, [](int sec) {
+            if (!sec) return;
+            g.set.recLimit = sec;
+            SaveSettings();
+            ShowToast(L"다음 녹화부터 " + duration::Format(sec) + L" 뒤에 자동으로 끝납니다.");
+        });
+        break;
+    }
     case ID_REC_OPEN_FOLDER:
         SHCreateDirectoryExW(nullptr, g.set.recordFolder.c_str(), nullptr);
         ShellExecuteW(g.hwnd, L"open", g.set.recordFolder.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
