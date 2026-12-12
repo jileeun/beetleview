@@ -1533,7 +1533,10 @@ static bool IsTrayStart(const wchar_t* arg) {
 // Removes the "start with Windows" entry if it belongs to this exe (another copy may have its own).
 // Leaves a note so that UninstallRollback can restore it.
 static const wchar_t* kAutostartNote = L"AutostartRemoved";
+static void CleanDragFolder(bool all);
+
 static void UninstallCleanup() {
+    CleanDragFolder(true);
     RegDeleteKeyValueW(HKEY_CURRENT_USER, kRegKey, kAutostartNote);
     wchar_t cmd[2048];
     DWORD size = sizeof(cmd);
@@ -2998,35 +3001,45 @@ static void InPlaceCancel() {
 // ---------------------------------------------------------------------------
 // Dragging a copy of the image out to other programs
 // ---------------------------------------------------------------------------
+// Empty if there is no temporary folder.
 static fs::path DragFolder() {
     std::error_code ec;
-    return fs::temp_directory_path(ec) / L"BeetleView";
+    const fs::path temp = fs::temp_directory_path(ec);
+    return ec || !temp.is_absolute() ? fs::path() : temp / L"BeetleView-drag";
 }
 
 // Receivers may read the file long after the drop (uploads), so copies are only removed after a day.
-static void CleanDragFolder() {
+static void CleanDragFolder(bool all) {
+    const fs::path dir = DragFolder();
+    if (dir.empty()) return;
     std::error_code ec;
     const auto old = fs::file_time_type::clock::now() - std::chrono::hours(24);
-    for (fs::directory_iterator it(DragFolder(), ec), end; !ec && it != end; it.increment(ec)) {
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
         std::error_code ec2;
         const auto t = fs::last_write_time(it->path(), ec2);
-        if (!ec2 && t < old) fs::remove_all(it->path(), ec2);
+        if (all || (!ec2 && t < old)) fs::remove_all(it->path(), ec2);
     }
 }
 
 // File to hand over: the one on disk if it is what the screen shows, else a PNG made for this drag.
-static std::wstring FileToDrag() {
+static std::wstring FileToDrag(bool& temporary) {
+    temporary = false;
     const bool onDisk = !g.unsaved && g.fileIndex >= 0 && g.fileIndex < static_cast<int>(g.files.size());
     if (onDisk && g.doc.Rev() == g.fileRev && GetFileAttributesW(g.files[g.fileIndex].c_str()) != INVALID_FILE_ATTRIBUTES)
         return g.files[g.fileIndex];
     ComPtr<IWICBitmapSource> src;
     if (!CurrentImageSource(src)) return {};
-    CleanDragFolder();
+    CleanDragFolder(false);
+    if (DragFolder().empty()) return {};
+    temporary = true;
     // A folder of its own keeps the name clean: no " (2)".
     const fs::path dir = DragFolder() / std::to_wstring(GetTickCount64());
     std::error_code ec;
     fs::create_directories(dir, ec);
-    const std::wstring name = onDisk ? fs::path(g.files[g.fileIndex]).stem().wstring() : TimestampName();
+    std::wstring name = onDisk ? fs::path(g.files[g.fileIndex]).stem().wstring() : TimestampName();
+    if (name.size() > 60) name.resize(60);  // the whole path must stay below MAX_PATH
+    while (!name.empty() && (IS_HIGH_SURROGATE(name.back()) || name.back() == L' ' || name.back() == L'.')) name.pop_back();
+    if (name.empty()) name = TimestampName();
     const std::wstring path = (dir / (name + L".png")).wstring();
     return SUCCEEDED(SaveImageFile(src.Get(), path)) ? path : std::wstring();
 }
@@ -3035,7 +3048,12 @@ static std::wstring FileToDrag() {
 // and a successful drop ends the capture.
 static void DragOut() {
     EndTextEdit(true);
-    const std::wstring path = FileToDrag();
+    bool temporary = false;
+    const std::wstring path = FileToDrag(temporary);
+    const auto discard = [&] {
+        std::error_code ec;
+        if (temporary && !path.empty()) fs::remove_all(fs::path(path).parent_path(), ec);
+    };
     PIDLIST_ABSOLUTE pidl = path.empty() ? nullptr : ILCreateFromPathW(path.c_str());
     ComPtr<IShellItem> item;
     ComPtr<IDataObject> data;
@@ -3043,7 +3061,14 @@ static void DragOut() {
                     SUCCEEDED(item->BindToHandler(nullptr, BHID_DataObject, IID_PPV_ARGS(&data)));
     ILFree(pidl);
     if (!ok) {
+        discard();
         ShowToast(L"내보낼 이미지를 만들지 못했습니다.");
+        return;
+    }
+    // Released while the file was being made: starting now would drop it at once on whatever is under the cursor.
+    if (GetAsyncKeyState(GetSystemMetrics(SM_SWAPBUTTON) ? VK_RBUTTON : VK_LBUTTON) >= 0) {
+        discard();
+        ShowToast(L"놓을 곳까지 마우스 버튼을 누른 채로 끌어 주세요.");
         return;
     }
     g.hotButton = -1;
@@ -3056,7 +3081,9 @@ static void DragOut() {
         hr = SHDoDragDrop(g.hwnd, data.Get(), nullptr, DROPEFFECT_COPY, &effect);
         DragAcceptFiles(g.hwnd, TRUE);
     }
+    // Releasing where nothing takes it also returns DRAGDROP_S_DROP, but without an effect.
     const bool dropped = hr == DRAGDROP_S_DROP && effect != DROPEFFECT_NONE;
+    if (!dropped) discard();
     if (g.inplace.on) {
         if (dropped) {
             InPlaceEnd({});
@@ -3692,7 +3719,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             g.dragOffX = g.offX;
             g.dragOffY = g.offY;
             const D2D1_POINT_2F p = ToImage(x, y, false);
-            g.dragOutReady = g.errorText.empty() && ImageFullyVisible() && p.x >= 0 && p.y >= 0 && p.x < g.imgW && p.y < g.imgH;
+            g.dragOutReady = !g.edit && g.errorText.empty() && ImageFullyVisible() && p.x >= 0 && p.y >= 0 && p.x < g.imgW && p.y < g.imgH;
             SetCapture(hwnd);
         }
         return 0;
@@ -4138,6 +4165,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     HWINEVENTHOOK fgHook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, OnForegroundChanged,
         0, 0, WINEVENT_OUTOFCONTEXT);
     RegisterCaptureHotkeys();
+    CleanDragFolder(false);
     if (HasRunEntry()) WriteRunEntry();  // keep the Run entry pointing at this exe (moved / reinstalled)
 
     if (argv) {
