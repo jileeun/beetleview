@@ -17,11 +17,21 @@ enum class Mode {
     Freehand,      // draw an arbitrary shape
 };
 
+// What to do with an area picked in Region mode (Options::chooseAction).
+enum class Action { Image, Video, Gif };
+
+struct Choice {
+    Action action = Action::Image;
+    RECT area{};                  // screen coordinates (set for Video / Gif)
+};
+
 struct Options {
     bool includeCursor = false;
     int fixedW = 640;
     int fixedH = 480;
     HWND activeWindow = nullptr;  // ActiveWindow mode: window to capture (null = current foreground)
+    bool chooseAction = false;    // Region mode: adjust the area first, then pick image / video / GIF
+    bool allowRecording = true;   // enables the video / GIF choices
     bool forRecording = false;    // overlay hint text talks about recording instead of capturing
 };
 
@@ -42,7 +52,9 @@ struct LastCapture {
 
 // Runs a capture. Interactive modes show a full-screen overlay and run a modal loop.
 // Returns false when cancelled or on failure.
-bool Run(Mode mode, const Options& opt, Image& out, LastCapture& last);
+// With opt.chooseAction the user may pick a recording instead: then `choice` says which one and where,
+// and `out` / `last` are left alone.
+bool Run(Mode mode, const Options& opt, Image& out, LastCapture& last, Choice* choice = nullptr);
 
 // Lets the user pick an area without capturing it (used to choose what to record).
 // FullScreen = the monitor under the cursor, ActiveWindow = opt.activeWindow / foreground window,
