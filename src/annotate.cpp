@@ -213,15 +213,13 @@ const Pixels::Blocks* Pixels::Get(int size) {
         }
         for (int bx = 0; bx < b.w; ++bx) {
             // Blocks are opaque (colour without the alpha), or the original would show through them.
-            // Only completely transparent ones stay so: there is nothing to hide.
+            // Completely transparent ones become grey: text added there earlier must be hidden too.
             const uint64_t* c = row[bx].c;
-            if (!c[3]) continue;
-            uint32_t v = 0xFF000000;
-            for (int i = 0; i < 3; ++i) v |= static_cast<uint32_t>(std::min<uint64_t>(255, (c[i] * 255 + c[3] / 2) / c[3])) << (i * 8);
+            uint32_t v = c[3] ? 0xFF000000 : 0xFFC0C0C0;
+            for (int i = 0; c[3] && i < 3; ++i) v |= static_cast<uint32_t>(std::min<uint64_t>(255, (c[i] * 255 + c[3] / 2) / c[3])) << (i * 8);
             b.px[static_cast<size_t>(by) * b.w + bx] = v;
         }
     }
-    if (cache_.size() >= 16) cache_.clear();  // sizes depend on the zoom, so they can pile up
     return &(cache_[size] = std::move(b));
 }
 

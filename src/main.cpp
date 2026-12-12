@@ -1979,9 +1979,12 @@ static D2D1_POINT_2F ToImage(int x, int y, bool clamp) {
 
 // Size in image pixels. Photos shown scaled down get proportionally bigger strokes, so they look the same on screen.
 static float EditSizeFor(Tool t) {
-    static const float stroke[] = { 2.5f, 4.5f, 8 }, marker[] = { 12, 20, 32 }, text[] = { 18, 28, 44 }, number[] = { 24, 34, 50 }, mosaic[] = { 10, 16, 28 };
-    const float* s = t == Tool::Marker ? marker : t == Tool::Text ? text : t == Tool::Number ? number
-                   : t == Tool::Mosaic ? mosaic : stroke;
+    if (t == Tool::Mosaic) {  // not by zoom: a bigger size must always hide more than a smaller one chosen earlier
+        static const float block[] = { 10, 16, 28 };
+        return std::round(block[g.set.editSize] * std::max(1.0f, std::max(g.imgW, g.imgH) / 1920.0f));
+    }
+    static const float stroke[] = { 2.5f, 4.5f, 8 }, marker[] = { 12, 20, 32 }, text[] = { 18, 28, 44 }, number[] = { 24, 34, 50 };
+    const float* s = t == Tool::Marker ? marker : t == Tool::Text ? text : t == Tool::Number ? number : stroke;
     return s[g.set.editSize] * g.dpi / std::min(1.0f, g.scale);
 }
 
