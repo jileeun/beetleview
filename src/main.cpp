@@ -261,6 +261,7 @@ struct App {
     RECT crop{};                     // image pixels
     bool cropSetBefore = false;      // state when the drag started
     RECT cropBefore{};
+    bool cropButtonPressed = false;  // by the last click
     int cropGrab = 0;                // CROP_... parts being dragged
     D2D1_POINT_2F cropAnchor{};
     int hotButton = -1;              // toolbar button under the mouse
@@ -394,7 +395,7 @@ static bool HasMediaBar() {
 static float EditBarHeight();  // 0 unless editing
 static void EndTextEdit(bool keep);
 static void ShowToast(const std::wstring& text);
-static void FinishInput();
+static bool FinishInput();
 static void InPlaceSave();
 static void InPlaceCopy();
 static void InPlaceCancel();
@@ -1937,7 +1938,7 @@ static bool CurrentImageSource(ComPtr<IWICBitmapSource>& out) {
 
 static void CopyCurrentImage() {
     if (g.inplace.on) return InPlaceCopy();
-    FinishInput();
+    if (!FinishInput()) return;
     ComPtr<IWICBitmapSource> src;
     if (!CurrentImageSource(src)) {
         ShowToast(L"복사할 이미지가 없습니다.");
@@ -2022,7 +2023,7 @@ static bool SaveWithDialog(IWICBitmapSource* src, std::wstring& savedPath) {
 
 static void SaveAsDialog() {
     if (g.inplace.on) return InPlaceSave();
-    FinishInput();
+    if (!FinishInput()) return;
     ComPtr<IWICBitmapSource> src;
     if (!CurrentImageSource(src)) {
         ShowToast(L"저장할 이미지가 없습니다.");
@@ -2279,7 +2280,9 @@ static D2D1_POINT_2F ToImage(int x, int y, bool clamp) {
 static float EditSizeFor(Tool t) {
     if (t == Tool::Mosaic) {  // not by zoom: a bigger size must always hide more than a smaller one chosen earlier
         static const float block[] = { 10, 16, 28 };
-        return std::round(block[g.set.editSize] * std::max(1.0f, std::max(g.imgW, g.imgH) / 1920.0f));
+        UINT w = g.imgW, h = g.imgH;
+        if (g.original) g.original->GetSize(&w, &h);  // cropping doesn't make the blocks finer
+        return std::round(block[g.set.editSize] * std::max(1.0f, std::max(w, h) / 1920.0f));
     }
     static const float stroke[] = { 2.5f, 4.5f, 8 }, marker[] = { 12, 20, 32 }, text[] = { 18, 28, 44 }, number[] = { 24, 34, 50 };
     const float* s = t == Tool::Marker ? marker : t == Tool::Text ? text : t == Tool::Number ? number : stroke;
@@ -2472,22 +2475,23 @@ static void SyncDocImage() {
     }
 }
 
-static void ApplyCrop() {
-    if (!g.cropSet || !g.image) return;
+static bool ApplyCrop() {
+    if (!g.cropSet || !g.image) return true;
     const RECT r = g.crop;
     const int w = r.right - r.left, h = r.bottom - r.top;
     if (w != static_cast<int>(g.imgW) || h != static_cast<int>(g.imgH)) {
         ComPtr<IWICBitmap> bmp;
         if (FAILED(g.wic->CreateBitmapFromSourceRect(g.image.Get(), r.left, r.top, w, h, &bmp))) {
             ShowToast(L"이미지를 자르지 못했습니다.");
-            return;
+            return false;
         }
         if (!g.original) g.original = g.image;
         auto& items = g.doc.Change();
         for (auto& it : items) annotate::Offset(it, static_cast<float>(-r.left), static_cast<float>(-r.top));
         items.erase(std::remove_if(items.begin(), items.end(), [&](const annotate::Item& it) {  // cut off completely
             const D2D1_RECT_F b = annotate::Bounds(EditGfx(), it);
-            return b.right <= 0 || b.bottom <= 0 || b.left >= w || b.top >= h;
+            const float m = it.type == Tool::Arrow ? it.size * 2.5f + 2 : 0;  // the head is wider than the line
+            return b.right + m <= 0 || b.bottom + m <= 0 || b.left - m >= w || b.top - m >= h;
         }), items.end());
         g.doc.SetImage(bmp.Get(), { g.origin.x + r.left, g.origin.y + r.top });
         g.selItem = -1;
@@ -2495,12 +2499,14 @@ static void ApplyCrop() {
     }
     LeaveCropTool();
     EditChanged();
+    return true;
 }
 
-// Before saving, copying or dragging out: what is being typed or marked counts as done.
-static void FinishInput() {
+// Before saving, copying or dragging out: what is being typed or marked counts as done. Returns false if the
+// crop failed: the parts to be cut off must not get out then.
+static bool FinishInput() {
     EndTextEdit(true);
-    if (g.edit && g.tool == Tool::Crop) ApplyCrop();
+    return !g.edit || g.tool != Tool::Crop || ApplyCrop();
 }
 
 static D2D1_RECT_F CropOnScreen() {
@@ -2515,9 +2521,10 @@ static void CropButtons(RECT out[2]) {
     const int w = static_cast<int>(112 * g.dpi), h = static_cast<int>(32 * g.dpi), gap = static_cast<int>(6 * g.dpi);
     const int total = w * 2 + gap, dist = static_cast<int>(10 * g.dpi);
     const int x = std::clamp<int>(static_cast<int>(c.right) - total, view.left, std::max<int>(view.left, view.right - total));
-    const int ys[] = { static_cast<int>(c.bottom) + dist, static_cast<int>(c.top) - dist - h,
-        std::min<int>(static_cast<int>(c.bottom), view.bottom) - dist - h };
     const RECT bar = LayoutEditBar(nullptr);
+    const int ys[] = { static_cast<int>(c.bottom) + dist, static_cast<int>(c.top) - dist - h,
+        std::min<int>(static_cast<int>(c.bottom), view.bottom) - dist - h, static_cast<int>(bar.top) - dist - h,
+        static_cast<int>(bar.bottom) + dist };
     int y = ys[2];
     for (int cand : ys) {
         const RECT box{ x, cand, x + total, cand + h };
@@ -2557,13 +2564,16 @@ static void MoveCrop(const RECT& from, int dx, int dy) {
     g.crop = { from.left + dx, from.top + dy, from.right + dx, from.bottom + dy };
 }
 
-static D2D1_POINT_2F Constrain(Tool t, D2D1_POINT_2F a, D2D1_POINT_2F b);
-
 static void CropDrag(D2D1_POINT_2F raw) {
     const LONG W = static_cast<LONG>(g.imgW), H = static_cast<LONG>(g.imgH);
     const RECT& from = g.cropBefore;
     if (g.cropGrab == CROP_NEW) {
-        const D2D1_POINT_2F a = g.cropAnchor, b = Constrain(Tool::Rect, a, raw);
+        const D2D1_POINT_2F a = g.cropAnchor;
+        D2D1_POINT_2F b = raw;
+        if (GetKeyState(VK_SHIFT) < 0) {  // a square, no bigger than the room there is
+            const float d = std::min({ std::max(std::fabs(raw.x - a.x), std::fabs(raw.y - a.y)), raw.x < a.x ? a.x : W - a.x, raw.y < a.y ? a.y : H - a.y });
+            b = { a.x + std::copysign(d, raw.x - a.x), a.y + std::copysign(d, raw.y - a.y) };
+        }
         RECT r{ std::lround(std::min(a.x, b.x)), std::lround(std::min(a.y, b.y)), std::lround(std::max(a.x, b.x)), std::lround(std::max(a.y, b.y)) };
         const RECT all{ 0, 0, W, H };
         g.cropSet = IntersectRect(&g.crop, &r, &all) != FALSE;
@@ -2575,6 +2585,14 @@ static void CropDrag(D2D1_POINT_2F raw) {
     if (g.cropGrab & CROP_RIGHT) g.crop.right = std::clamp<LONG>(from.right + dx, from.left + 1, W);
     if (g.cropGrab & CROP_TOP) g.crop.top = std::clamp<LONG>(from.top + dy, 0, from.bottom - 1);
     if (g.cropGrab & CROP_BOTTOM) g.crop.bottom = std::clamp<LONG>(from.bottom + dy, from.top + 1, H);
+    const bool corner = (g.cropGrab & (CROP_LEFT | CROP_RIGHT)) && (g.cropGrab & (CROP_TOP | CROP_BOTTOM));
+    if (corner && GetKeyState(VK_SHIFT) < 0) {
+        const bool l = (g.cropGrab & CROP_LEFT) != 0, t = (g.cropGrab & CROP_TOP) != 0;
+        const LONG d = std::min({ std::max(g.crop.right - g.crop.left, g.crop.bottom - g.crop.top), l ? from.right : W - from.left,
+            t ? from.bottom : H - from.top });
+        (l ? g.crop.left : g.crop.right) = l ? from.right - d : from.left + d;
+        (t ? g.crop.top : g.crop.bottom) = t ? from.bottom - d : from.top + d;
+    }
 }
 
 static void DrawCrop() {
@@ -2638,7 +2656,7 @@ static void SetEditMode(bool on) {
 // Ctrl+S while editing: our own captures are updated in place, anything else goes through "save as".
 static void SaveEdits() {
     if (g.inplace.on) return InPlaceSave();
-    FinishInput();
+    if (!FinishInput()) return;
     if (!ShowingOwnCapture()) {
         SaveAsDialog();
         return;
@@ -2730,6 +2748,8 @@ static void EditPress(int id) {
 // Returns false when the viewer should handle the press (dragging the image).
 static bool EditDown(int x, int y, bool dbl) {
     if (!g.edit) return false;
+    if (dbl && g.cropButtonPressed) return true;  // the other half belongs to a button that is gone now
+    g.cropButtonPressed = false;
     const int btn = EditButtonAt(x, y);
     if (btn == EB_DRAG) {
         POINT pt{ x, y };
@@ -2754,6 +2774,7 @@ static bool EditDown(int x, int y, bool dbl) {
     const float tol = 6 * g.dpi / g.scale;
     if (g.tool == Tool::Crop) {
         const int b = CropButtonAt(x, y), hit = CropHit(x, y);
+        g.cropButtonPressed = b >= 0;
         if (b == 0 || (dbl && hit == CROP_MOVE)) {
             ApplyCrop();
         } else if (b == 1) {
@@ -2765,6 +2786,8 @@ static bool EditDown(int x, int y, bool dbl) {
             g.cropBefore = g.crop;
             g.cropAnchor = hit == CROP_NEW ? p : raw;
             g.editDrag = EditDrag::Crop;
+            g.dragRecorded = false;
+            g.dragLast = raw;
             SetCapture(g.hwnd);
             Invalidate();
         }
@@ -2851,8 +2874,10 @@ static bool EditMove(int x, int y) {
     }
     const D2D1_POINT_2F raw = ToImage(x, y, false), p = ToImage(x, y, true);
     if (g.editDrag == EditDrag::Crop) {
-        // A plain click outside keeps the area.
-        if (g.cropGrab != CROP_NEW || std::hypot(raw.x - g.cropAnchor.x, raw.y - g.cropAnchor.y) * g.scale > 3) CropDrag(raw);
+        // A plain click (also the first one of a double click) changes nothing.
+        if (!g.dragRecorded && std::hypot(raw.x - g.dragLast.x, raw.y - g.dragLast.y) * g.scale <= 4) return true;
+        g.dragRecorded = true;
+        CropDrag(raw);
     } else if (g.editDrag == EditDrag::Draw) {
         if (g.draft.type == Tool::Pen || g.draft.type == Tool::Marker) g.draft.pts.push_back(p);
         else g.draft.pts[1] = Constrain(g.draft.type, g.draft.pts[0], p);
@@ -2913,9 +2938,8 @@ static bool EditKey(WPARAM vk) {
         return true;
     case VK_DELETE: DeleteSelected(); return true;
     case VK_RETURN:
-        if (g.tool != Tool::Crop) return false;
-        ApplyCrop();
-        return true;
+        ApplyCrop();  // does nothing without a marked area
+        return true;  // a held Enter must not go on to toggle full screen
     case VK_LEFT: case VK_RIGHT: case VK_UP: case VK_DOWN: {
         if (g.tool == Tool::Crop && g.cropSet) {
             const int s = shift ? 10 : 1;
@@ -3123,6 +3147,7 @@ static bool ResolveUnsaved() {
     }
     if (r == IDCANCEL) return false;
     if (r == IDYES) {
+        if (!FinishInput()) return false;
         ComPtr<IWICBitmap> bmp;
         if (FAILED(ImageToSave(bmp))) {
             ShowToast(L"편집한 이미지를 만들지 못했습니다.");
@@ -3154,6 +3179,7 @@ static bool SaveUnsavedQuietly() {
     };
     EndTextEdit(true);
     if ((g.unsaved && g.image) || EditsUnsaved()) {  // edits go to a new file, the original stays
+        FinishInput();
         ComPtr<IWICBitmap> bmp;
         if (SUCCEEDED(ImageToSave(bmp)) && save(bmp.Get())) {
             g.unsaved = false;
@@ -3338,7 +3364,7 @@ static void InPlaceEnd(const std::wstring& saved) {
 }
 
 static void InPlaceSave() {
-    FinishInput();
+    if (!FinishInput()) return;
     ComPtr<IWICBitmap> bmp;
     if (FAILED(ImageToSave(bmp))) {
         ShowToast(L"편집한 이미지를 만들지 못했습니다.");
@@ -3355,7 +3381,7 @@ static void InPlaceSave() {
 }
 
 static void InPlaceCopy() {
-    FinishInput();
+    if (!FinishInput()) return;
     ComPtr<IWICBitmap> bmp;
     if (FAILED(ImageToSave(bmp)) || FAILED(CopyImageToClipboard(bmp.Get()))) {
         ShowToast(L"클립보드에 복사하지 못했습니다.");
@@ -3423,7 +3449,7 @@ static std::wstring FileToDrag(bool& temporary) {
 // Runs the drag while the mouse button is down. When editing on the screen, the window gets out of the way,
 // and a successful drop ends the capture.
 static void DragOut() {
-    FinishInput();
+    if (!FinishInput()) return;
     bool temporary = false;
     const std::wstring path = FileToDrag(temporary);
     const auto discard = [&] {
