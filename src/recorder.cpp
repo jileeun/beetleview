@@ -13,6 +13,7 @@
 #define WIN32_LEAN_AND_MEAN
 
 #include "recorder.h"
+#include "theme.h"
 
 #include <mfapi.h>
 #include <mfidl.h>
@@ -505,7 +506,7 @@ void PaintBar(HWND hwnd) {
     HGDIOBJ oldFont = SelectObject(dc, s->font);
     SetBkMode(dc, TRANSPARENT);
 
-    HBRUSH bg = CreateSolidBrush(RGB(30, 30, 30));
+    HBRUSH bg = CreateSolidBrush(theme::Gdi(theme::kPanel));
     FillRect(dc, &rc, bg);
     DeleteObject(bg);
 
@@ -529,7 +530,7 @@ void PaintBar(HWND hwnd) {
         break;
     case State::Stopping: status = L"저장 중..."; break;
     }
-    SetTextColor(dc, RGB(240, 240, 240));
+    SetTextColor(dc, theme::Gdi(theme::kInk));
     RECT tr{ Px(32), 0, rc.right, rc.bottom };
     DrawTextW(dc, status.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
@@ -537,7 +538,8 @@ void PaintBar(HWND hwnd) {
     int n = Buttons(b);
     for (int i = 0; i < n; ++i) {
         const bool stop = s->state == State::Countdown || i == 1;
-        COLORREF c = stop ? (s->hover == i ? RGB(200, 60, 60) : RGB(170, 45, 45)) : (s->hover == i ? RGB(85, 85, 85) : RGB(60, 60, 60));
+        COLORREF c = stop ? (s->hover == i ? RGB(200, 60, 60) : RGB(170, 45, 45)) : theme::Gdi(s->hover == i ? theme::kButtonHot : theme::kButton);
+        SetTextColor(dc, theme::Gdi(stop ? theme::kPearl : theme::kInk));
         HBRUSH bb = CreateSolidBrush(c);
         FillRect(dc, &b[i], bb);
         DeleteObject(bb);
@@ -662,11 +664,11 @@ LRESULT CALLBACK CountProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         HDC dc = BeginPaint(hwnd, &ps);
         RECT rc;
         GetClientRect(hwnd, &rc);
-        HBRUSH bg = CreateSolidBrush(RGB(25, 25, 25));
+        HBRUSH bg = CreateSolidBrush(theme::Gdi(theme::kBack));
         FillRect(dc, &rc, bg);
         DeleteObject(bg);
         SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, RGB(255, 255, 255));
+        SetTextColor(dc, theme::Gdi(theme::kFern));
         HGDIOBJ of = SelectObject(dc, s->bigFont);
         std::wstring n = std::to_wstring(std::max(1, s->countLeft));
         DrawTextW(dc, n.c_str(), -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);

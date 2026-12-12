@@ -31,6 +31,7 @@
 #include "annotate.h"
 #include "capture.h"
 #include "recorder.h"
+#include "theme.h"
 #include "version.h"
 
 #include <algorithm>
@@ -197,6 +198,7 @@ struct App {
     bool showHelp = false;
 
     // Shared image view
+    ComPtr<ID2D1Bitmap> emblem;      // app icon on the start screen
     ComPtr<ID2D1Bitmap> bitmap;
     UINT imgW = 0, imgH = 0;
     bool fit = true;
@@ -1009,8 +1011,8 @@ static HRESULT CreateFonts() {
         DWRITE_FONT_STRETCH_NORMAL, 15.0f * g.dpi, L"ko-kr", &g.fontCenter));
     g.fontCenter->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
     g.fontCenter->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    HR(g.dwrite->CreateTextFormat(face, nullptr, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL,
-        DWRITE_FONT_STRETCH_NORMAL, 34.0f * g.dpi, L"ko-kr", &g.fontTitle));
+    HR(g.dwrite->CreateTextFormat(L"Georgia", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_FONT_STRETCH_NORMAL, 38.0f * g.dpi, L"ko-kr", &g.fontTitle));
     g.fontTitle->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
     HR(g.dwrite->CreateTextFormat(face, nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
         DWRITE_FONT_STRETCH_NORMAL, 13.0f * g.dpi, L"ko-kr", &g.fontBar));
@@ -1038,6 +1040,7 @@ static HRESULT CreateDeviceResources() {
 }
 
 static void DiscardDeviceResources() {
+    g.emblem.Reset();
     g.inplace.bitmap.Reset();
     g.bitmap.Reset();
     g.brush.Reset();
@@ -1092,6 +1095,14 @@ static const wchar_t* kHelpText =
     L"클립보드 복사  Ctrl+C  ·  저장  Ctrl+S  ·  처음 화면  Ctrl+N  ·  메뉴  우클릭\n"
     L"도움말  F1";
 
+// Rounded box for notices and labels on top of other content.
+static void FillNotice(D2D1_RECT_F r, float radius) {
+    g.brush->SetColor(D2D1::ColorF(theme::kPearl, 0.96f));
+    g.rt->FillRoundedRectangle(D2D1::RoundedRect(r, radius, radius), g.brush.Get());
+    g.brush->SetColor(D2D1::ColorF(theme::kGold));
+    g.rt->DrawRoundedRectangle(D2D1::RoundedRect(r, radius, radius), g.brush.Get(), std::max(1.0f, g.dpi));
+}
+
 static void DrawImage() {
     if (!g.bitmap) return;
     D2D1_RECT_F dst = D2D1::RectF(g.offX, g.offY, g.offX + g.imgW * g.scale, g.offY + g.imgH * g.scale);
@@ -1107,9 +1118,8 @@ static void DrawImage() {
     if (g.kind == MediaKind::Gif && g.gifPaused) {
         RECT rc = ClientRect();
         D2D1_RECT_F r = D2D1::RectF(rc.right - 120 * g.dpi, 10 * g.dpi, rc.right - 10 * g.dpi, 40 * g.dpi);
-        g.brush->SetColor(D2D1::ColorF(0, 0, 0, 0.6f));
-        g.rt->FillRoundedRectangle(D2D1::RoundedRect(r, 6 * g.dpi, 6 * g.dpi), g.brush.Get());
-        DrawLabel(L"일시정지", g.fontCenter.Get(), r, D2D1::ColorF(D2D1::ColorF::White));
+        FillNotice(r, 6 * g.dpi);
+        DrawLabel(L"일시정지", g.fontCenter.Get(), r, D2D1::ColorF(theme::kInk));
     }
 }
 
@@ -1117,14 +1127,15 @@ static void DrawMediaBar() {
     RECT rc = ClientRect();
     float H = BarHeight();
     float top = rc.bottom - H;
-    FillBox(D2D1::RectF(0, top, static_cast<float>(rc.right), static_cast<float>(rc.bottom)), D2D1::ColorF(0x202020));
+    FillBox(D2D1::RectF(0, top, static_cast<float>(rc.right), static_cast<float>(rc.bottom)), D2D1::ColorF(theme::kPanel));
+    FillBox(D2D1::RectF(0, top, static_cast<float>(rc.right), top + std::max(1.0f, std::round(g.dpi))), D2D1::ColorF(theme::kGold));
     const bool gif = g.kind == MediaKind::Gif;
     if (!gif && !g.engine) return;
     if (gif && g.gifFrames.empty()) return;
 
     // Play / pause glyph
     float cx = H / 2, cy = top + H / 2, s = H * 0.25f;
-    g.brush->SetColor(D2D1::ColorF(0xEEEEEE));
+    g.brush->SetColor(D2D1::ColorF(theme::kInk));
     const bool stopped = gif ? g.gifPaused : (g.engine->IsPaused() || g.engine->IsEnded());
     if (stopped) {
         ComPtr<ID2D1PathGeometry> geo;
@@ -1148,13 +1159,16 @@ static void DrawMediaBar() {
     float x0, x1;
     TrackRange(x0, x1);
     float th = 4 * g.dpi;
-    FillBox(D2D1::RectF(x0, cy - th / 2, x1, cy + th / 2), D2D1::ColorF(0x555555));
+    FillBox(D2D1::RectF(x0, cy - th / 2, x1, cy + th / 2), D2D1::ColorF(theme::kTrack));
     if (std::isfinite(dur) && dur > 0) {
         float r = static_cast<float>(std::clamp(cur / dur, 0.0, 1.0));
         float xp = x0 + (x1 - x0) * r;
-        FillBox(D2D1::RectF(x0, cy - th / 2, xp, cy + th / 2), D2D1::ColorF(0x3FB950));
-        g.brush->SetColor(D2D1::ColorF(0xFFFFFF));
-        g.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(xp, cy), 6 * g.dpi, 6 * g.dpi), g.brush.Get());
+        FillBox(D2D1::RectF(x0, cy - th / 2, xp, cy + th / 2), D2D1::ColorF(theme::kFern));
+        const D2D1_ELLIPSE knob = D2D1::Ellipse(D2D1::Point2F(xp, cy), 6.5f * g.dpi, 6.5f * g.dpi);  // a pearl set in gold
+        g.brush->SetColor(D2D1::ColorF(theme::kPearl));
+        g.rt->FillEllipse(knob, g.brush.Get());
+        g.brush->SetColor(D2D1::ColorF(theme::kGold));
+        g.rt->DrawEllipse(knob, g.brush.Get(), 2 * g.dpi);
     }
 
     // Time + volume (video) or frame number (GIF)
@@ -1169,27 +1183,85 @@ static void DrawMediaBar() {
     else
         t += g.muted ? L"음소거" : (L"볼륨 " + std::to_wstring(static_cast<int>(std::lround(g.volume * 100))) + L"%");
     DrawLabel(t, g.fontBar.Get(), D2D1::RectF(x1 + 10 * g.dpi, top, rc.right - 12 * g.dpi, static_cast<float>(rc.bottom)),
-        D2D1::ColorF(0xDDDDDD));
+        D2D1::ColorF(theme::kInk));
 }
+
+// Fern frond along a curved stem, like the ones on the app icon.
+static void DrawFern(D2D1_POINT_2F a, D2D1_POINT_2F b, float bend, float size, float opacity) {
+    constexpr int kPairs = 15;
+    const auto at = [&](float t) {
+        const float k = bend * std::sin(3.14159265f * t);
+        return D2D1::Point2F(a.x + (b.x - a.x) * t - (b.y - a.y) * k, a.y + (b.y - a.y) * t + (b.x - a.x) * k);
+    };
+    ComPtr<ID2D1PathGeometry> geo;
+    ComPtr<ID2D1GeometrySink> sink;
+    if (FAILED(g.d2d->CreatePathGeometry(&geo)) || FAILED(geo->Open(&sink))) return;
+    sink->SetFillMode(D2D1_FILL_MODE_WINDING);
+    for (int i = 0; i < kPairs; ++i) {
+        const float t = 0.05f + 0.92f * i / (kPairs - 1);
+        const D2D1_POINT_2F p = at(t), q = at(t + 0.01f);
+        const float dir = std::atan2(q.y - p.y, q.x - p.x);
+        const float len = size * (t < 0.3f ? 0.55f + 1.5f * t : 1 - 0.8f * (t - 0.3f) / 0.7f);
+        for (int side = -1; side <= 1; side += 2) {
+            const float ang = dir + side * 1.05f, c = std::cos(ang), s = std::sin(ang), w = len * 0.2f;
+            const auto local = [&](float x, float y) { return D2D1::Point2F(p.x + c * x - s * y, p.y + s * x + c * y); };
+            const float turn = static_cast<float>(side);  // same winding on both sides, so overlaps stay filled
+            sink->BeginFigure(p, D2D1_FIGURE_BEGIN_FILLED);
+            sink->AddBezier({ local(len * 0.25f, -w * turn), local(len * 0.7f, -w * 0.8f * turn), local(len, 0) });
+            sink->AddBezier({ local(len * 0.7f, w * 0.8f * turn), local(len * 0.25f, w * turn), p });
+            sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+        }
+    }
+    if (FAILED(sink->Close())) return;
+    g.brush->SetColor(D2D1::ColorF(theme::kFern, opacity));
+    g.rt->FillGeometry(geo.Get(), g.brush.Get());
+    D2D1_POINT_2F prev = at(0);
+    for (int i = 1; i <= 24; ++i) {
+        const D2D1_POINT_2F next = at(i / 24.0f);
+        g.rt->DrawLine(prev, next, g.brush.Get(), size * 0.035f);
+        prev = next;
+    }
+}
+
+static HICON LoadAppIcon(int px);
 
 static void DrawWelcome() {
     RECT rc = ClientRect();
     float w = static_cast<float>(rc.right), h = static_cast<float>(rc.bottom);
-    float top = h / 2 - 190 * g.dpi;
-    DrawLabel(L"BeetleView", g.fontTitle.Get(), D2D1::RectF(0, top, w, top + 50 * g.dpi), D2D1::ColorF(0x3FB950));
+    const float u = g.dpi, badge = h >= 560 * u ? 104 * u : 0;  // no room for the emblem in a low window
+    float top = h / 2 - 195 * u + badge / 2;
+    const float f = std::min(w * 0.42f, h * 0.75f);
+    DrawFern({ -0.02f * w, h + 0.05f * f }, { f * 0.42f, h - f }, -0.16f, f * 0.24f, 0.20f);
+    DrawFern({ w * 1.02f, -0.05f * f }, { w - f * 0.42f, f }, -0.16f, f * 0.24f, 0.20f);
+    if (badge > 0) {
+        if (!g.emblem) {
+            HICON icon = LoadAppIcon(256);
+            ComPtr<IWICBitmap> bmp;
+            ComPtr<IWICFormatConverter> conv;
+            if (icon && SUCCEEDED(g.wic->CreateBitmapFromHICON(icon, &bmp)) && SUCCEEDED(g.wic->CreateFormatConverter(&conv)) &&
+                SUCCEEDED(conv->Initialize(bmp.Get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0,
+                    WICBitmapPaletteTypeCustom)))
+                g.rt->CreateBitmapFromWicBitmap(conv.Get(), nullptr, &g.emblem);
+            if (icon) DestroyIcon(icon);
+        }
+        const D2D1_RECT_F r = D2D1::RectF(std::round((w - 96 * u) / 2), std::round(top - badge), std::round((w + 96 * u) / 2),
+            std::round(top - badge + 96 * u));
+        if (g.emblem && g.dc) g.dc->DrawBitmap(g.emblem.Get(), &r, 1.0f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, nullptr, nullptr);
+        else if (g.emblem) g.rt->DrawBitmap(g.emblem.Get(), r);
+    }
+    DrawLabel(L"BeetleView", g.fontTitle.Get(), D2D1::RectF(0, top, w, top + 50 * g.dpi), D2D1::ColorF(theme::kFern));
     DrawLabel(L"이미지 · GIF · 동영상 뷰어 · 화면 캡처     v" BEETLEVIEW_VERSION_WSTRING, g.fontCenter.Get(),
-        D2D1::RectF(0, top + 50 * g.dpi, w, top + 80 * g.dpi), D2D1::ColorF(0xAAAAAA));
-    DrawLabel(kHelpText, g.fontCenter.Get(), D2D1::RectF(0, top + 90 * g.dpi, w, top + 400 * g.dpi), D2D1::ColorF(0xCCCCCC));
+        D2D1::RectF(0, top + 50 * g.dpi, w, top + 80 * g.dpi), D2D1::ColorF(theme::kInkSoft));
+    DrawLabel(kHelpText, g.fontCenter.Get(), D2D1::RectF(0, top + 90 * g.dpi, w, top + 400 * g.dpi), D2D1::ColorF(theme::kInk));
 }
 
 static void DrawHelpOverlay() {
     RECT rc = ClientRect();
     float w = static_cast<float>(rc.right), h = static_cast<float>(rc.bottom);
-    float pw = std::min(w - 20 * g.dpi, 560 * g.dpi), ph = std::min(h - 20 * g.dpi, 300 * g.dpi);
+    float pw = std::min(w - 20 * g.dpi, 640 * g.dpi), ph = std::min(h - 20 * g.dpi, 336 * g.dpi);
     D2D1_RECT_F r = D2D1::RectF((w - pw) / 2, (h - ph) / 2, (w + pw) / 2, (h + ph) / 2);
-    g.brush->SetColor(D2D1::ColorF(0, 0, 0, 0.8f));
-    g.rt->FillRoundedRectangle(D2D1::RoundedRect(r, 10 * g.dpi, 10 * g.dpi), g.brush.Get());
-    DrawLabel(kHelpText, g.fontCenter.Get(), r, D2D1::ColorF(0xEEEEEE));
+    FillNotice(r, 10 * g.dpi);
+    DrawLabel(kHelpText, g.fontCenter.Get(), r, D2D1::ColorF(theme::kInk));
 }
 
 // ---------------------------------------------------------------------------
@@ -1537,9 +1609,8 @@ static void DrawToast() {
     float w = m.width + pad * 2, h = m.height + pad * 2;
     float bottom = rc.bottom - 20 * g.dpi - (HasMediaBar() ? BarHeight() : 0);
     D2D1_RECT_F r = D2D1::RectF((rc.left + rc.right - w) / 2, bottom - h, (rc.left + rc.right + w) / 2, bottom);
-    g.brush->SetColor(D2D1::ColorF(0, 0, 0, 0.8f));
-    g.rt->FillRoundedRectangle(D2D1::RoundedRect(r, 8 * g.dpi, 8 * g.dpi), g.brush.Get());
-    g.brush->SetColor(D2D1::ColorF(0xF0F0F0));
+    FillNotice(r, 8 * g.dpi);
+    g.brush->SetColor(D2D1::ColorF(theme::kInk));
     g.rt->DrawTextLayout(D2D1::Point2F(r.left + pad, r.top + pad), layout.Get(), g.brush.Get());
 }
 
@@ -2505,14 +2576,14 @@ static void DrawAnnotations() {
     if (g.edit && ValidSelection() && !g.textEdit) {
         const D2D1_RECT_F b = annotate::Bounds(EditGfx(), items[g.selItem]);
         const float m = 3 * g.dpi;
-        g.brush->SetColor(D2D1::ColorF(0x3FB950));
+        g.brush->SetColor(D2D1::ColorF(theme::kGold));
         g.rt->DrawRectangle(D2D1::RectF(g.offX + b.left * g.scale - m, g.offY + b.top * g.scale - m, g.offX + b.right * g.scale + m,
             g.offY + b.bottom * g.scale + m), g.brush.Get(), 1.0f * g.dpi);
         for (const auto& p : annotate::Grips(items[g.selItem])) {
             const D2D1_ELLIPSE e = D2D1::Ellipse({ g.offX + p.x * g.scale, g.offY + p.y * g.scale }, 5 * g.dpi, 5 * g.dpi);
             g.brush->SetColor(D2D1::ColorF(0xFFFFFF));
             g.rt->FillEllipse(e, g.brush.Get());
-            g.brush->SetColor(D2D1::ColorF(0x3FB950));
+            g.brush->SetColor(D2D1::ColorF(theme::kGold));
             g.rt->DrawEllipse(e, g.brush.Get(), 1.5f * g.dpi);
         }
     }
@@ -2540,7 +2611,15 @@ static void DrawEditBar() {
     std::vector<EditButton> buttons;
     const RECT bar = LayoutEditBar(&buttons), view = g.inplace.on ? g.inplace.mon : ClientRect();
     FillBox(D2D1::RectF(static_cast<float>(bar.left), static_cast<float>(bar.top), static_cast<float>(bar.right),
-        static_cast<float>(bar.bottom)), D2D1::ColorF(0x262626));
+        static_cast<float>(bar.bottom)), D2D1::ColorF(theme::kPanel));
+    const float line = std::max(1.0f, std::round(g.dpi));
+    if (g.inplace.on) {  // a free-standing box
+        g.brush->SetColor(D2D1::ColorF(theme::kGold));
+        g.rt->DrawRectangle(D2D1::RectF(bar.left + line / 2, bar.top + line / 2, bar.right - line / 2, bar.bottom - line / 2),
+            g.brush.Get(), line);
+    } else {
+        FillBox(D2D1::RectF(0, bar.bottom - line, static_cast<float>(bar.right), static_cast<float>(bar.bottom)), D2D1::ColorF(theme::kGold));
+    }
     RECT hot{};
     for (const auto& b : buttons) {
         const float pad = 2 * g.dpi;
@@ -2550,17 +2629,17 @@ static void DrawEditBar() {
         const bool size = b.id >= EB_SIZE && b.id < EB_SIZE + kEditSizeCount;
         const bool active = (tool && b.id == static_cast<int>(g.tool)) || (size && b.id - EB_SIZE == g.set.editSize);
         if (active || b.id == g.hotButton) {
-            g.brush->SetColor(D2D1::ColorF(active ? 0x2E7D3C : 0x404040));
+            g.brush->SetColor(D2D1::ColorF(active ? theme::kFern : theme::kButton));
             g.rt->FillRoundedRectangle(D2D1::RoundedRect(r, 4 * u, 4 * u), g.brush.Get());
         }
         if (b.id == g.hotButton) hot = b.r;
         const bool enabled = b.id == EB_UNDO ? g.doc.CanUndo() : b.id == EB_REDO ? g.doc.CanRedo() : b.id == EB_DELETE ? ValidSelection() : true;
-        const uint32_t ink = enabled ? 0xF0F0F0 : 0x6A6A6A;
+        const uint32_t ink = active ? theme::kPearl : enabled ? theme::kInk : theme::kDisabled;
         if (color) {
             const bool on = b.id - EB_COLOR == g.set.editColor;
             g.brush->SetColor(D2D1::ColorF(kEditColors[b.id - EB_COLOR]));
             g.rt->FillEllipse(D2D1::Ellipse({ cx, cy }, 9 * u, 9 * u), g.brush.Get());
-            g.brush->SetColor(D2D1::ColorF(on ? 0xFFFFFF : 0x707070));
+            g.brush->SetColor(D2D1::ColorF(on ? theme::kFern : theme::kDisabled));
             g.rt->DrawEllipse(D2D1::Ellipse({ cx, cy }, (on ? 12 : 9) * u, (on ? 12 : 9) * u), g.brush.Get(), (on ? 2 : 1) * u);
         } else if (size) {
             const float d = (3.0f + 2.5f * (b.id - EB_SIZE)) * u;
@@ -2581,7 +2660,7 @@ static void DrawEditBar() {
             case Tool::Pen:
                 for (int i = 0; i <= 16; ++i) it.pts.push_back({ cx - k + i * k / 8, cy - std::sin(i * 0.39f) * k * 0.6f });
                 break;
-            case Tool::Marker: it.size = 9 * u; it.color = 0xFFE040; it.pts = { { cx - k * 0.8f, cy }, { cx + k * 0.8f, cy } }; break;
+            case Tool::Marker: it.size = 9 * u; it.color = active ? 0xFFE040 : 0xE09000; it.pts = { { cx - k * 0.8f, cy }, { cx + k * 0.8f, cy } }; break;
             case Tool::Text: {
                 it.text = L"가";
                 it.size = 17 * u;
@@ -2593,8 +2672,8 @@ static void DrawEditBar() {
             case Tool::Mosaic: break;
             }
             if (it.type == Tool::Select) DrawLabel(L"\xE8B0", g.fontIcon.Get(), r, D2D1::ColorF(ink));
-            else if (it.type == Tool::Mosaic) {  // blocks in different greys
-                static const uint32_t grey[] = { 0xF0F0F0, 0x808080, 0xC0C0C0, 0x909090, 0xD8D8D8, 0x686868, 0xB0B0B0, 0x787878, 0xF0F0F0 };
+            else if (it.type == Tool::Mosaic) {  // blocks in different shades
+                static const uint32_t grey[] = { 0xD8CDBE, 0x5C4E42, 0xA3927F, 0x7A6A5B, 0xF8F2E8, 0x4A3D33, 0x94836F, 0x6A5B4D, 0xD8CDBE };
                 const float c = std::round(5.5f * u), x0 = std::round(cx - c * 1.5f), y0 = std::round(cy - c * 1.5f);
                 for (int i = 0; i < 9; ++i) {
                     const float x = x0 + (i % 3) * c, y = y0 + (i / 3) * c;
@@ -2615,9 +2694,8 @@ static void DrawEditBar() {
         const float x = std::clamp((hot.left + hot.right) / 2.0f - w / 2, lo, std::max(lo, view.right - w));
         const float y = bar.bottom + 30 * g.dpi <= view.bottom ? bar.bottom + 4 * g.dpi : bar.top - 30 * g.dpi;
         const D2D1_RECT_F r = D2D1::RectF(x, y, x + w, y + 26 * g.dpi);
-        g.brush->SetColor(D2D1::ColorF(0x101010, 0.92f));
-        g.rt->FillRoundedRectangle(D2D1::RoundedRect(r, 4 * g.dpi, 4 * g.dpi), g.brush.Get());
-        DrawLabel(name, g.fontCenter.Get(), r, D2D1::ColorF(0xF0F0F0));
+        FillNotice(r, 4 * g.dpi);
+        DrawLabel(name, g.fontCenter.Get(), r, D2D1::ColorF(theme::kInk));
     }
 }
 
@@ -2898,9 +2976,9 @@ static void DrawInPlaceBackdrop() {
     const float w = 620 * g.dpi, x = (m.left + m.right - w) / 2, y = m.top + 16 * g.dpi;
     const D2D1_RECT_F r = D2D1::RectF(x, y, x + w, y + 30 * g.dpi);
     if (a.top < r.bottom + 4 * g.dpi) return;  // would cover the capture
-    FillBox(r, D2D1::ColorF(0x181818));
+    FillNotice(r, 4 * g.dpi);
     DrawLabel(L"영역 위에 그리세요   ·   Ctrl+Z / Ctrl+Y: 뒤로 / 앞으로   ·   Ctrl+S: 저장   ·   Ctrl+C: 복사   ·   Esc: 취소",
-        g.fontUiCenter.Get(), r, D2D1::ColorF(0xF0F0F0));
+        g.fontUiCenter.Get(), r, D2D1::ColorF(theme::kInk));
 }
 
 static void BeginRecording(const RECT& area, bool gif, bool restore);
@@ -3319,12 +3397,12 @@ static void OnPaint() {
     if (SUCCEEDED(CreateDeviceResources())) {
         g.rt->BeginDraw();
         g.rt->SetTransform(D2D1::Matrix3x2F::Identity());
-        g.rt->Clear(g.kind == MediaKind::Video ? D2D1::ColorF(0x000000) : D2D1::ColorF(0x1B1B1B));
+        g.rt->Clear(g.kind == MediaKind::Video ? D2D1::ColorF(0x000000) : D2D1::ColorF(theme::kBack));
         RECT rc = ClientRect();
         D2D1_RECT_F full = D2D1::RectF(0, 0, static_cast<float>(rc.right), static_cast<float>(rc.bottom));
 
         if (!g.errorText.empty()) {
-            DrawLabel(g.errorText, g.fontCenter.Get(), full, D2D1::ColorF(0xFF7B72));
+            DrawLabel(g.errorText, g.fontCenter.Get(), full, D2D1::ColorF(g.kind == MediaKind::Video ? 0xFF9A8A : theme::kError));
         } else if (g.kind == MediaKind::Image || g.kind == MediaKind::Gif) {
             EnsureBitmap();
             if (g.inplace.on) DrawInPlaceBackdrop();
@@ -3922,6 +4000,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     LoadSettings();
     BOOL noAnim = TRUE;  // hide/show instantly so captures never contain a fading viewer window
     DwmSetWindowAttribute(g.hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &noAnim, sizeof(noAnim));
+    // Title bar in the colours of the window (Windows 11; ignored by Windows 10)
+    const COLORREF caption = theme::Gdi(theme::kPanel), captionText = theme::Gdi(theme::kInk), frame = theme::Gdi(theme::kGold);
+    DwmSetWindowAttribute(g.hwnd, DWMWA_CAPTION_COLOR, &caption, sizeof(caption));
+    DwmSetWindowAttribute(g.hwnd, DWMWA_TEXT_COLOR, &captionText, sizeof(captionText));
+    DwmSetWindowAttribute(g.hwnd, DWMWA_BORDER_COLOR, &frame, sizeof(frame));
 
     g.videoWnd = CreateWindowExW(0, kVideoClass, nullptr, WS_CHILD | WS_CLIPSIBLINGS, 0, 0, 1, 1,
         g.hwnd, nullptr, hInst, nullptr);
