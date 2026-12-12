@@ -25,7 +25,7 @@ D2D1_RECT_F Box(const Item& it) {
     return { std::min(a.x, b.x), std::min(a.y, b.y), std::max(a.x, b.x), std::max(a.y, b.y) };
 }
 
-bool HasBox(const Item& it) { return it.type == Tool::Rect || it.type == Tool::Ellipse; }
+bool HasBox(const Item& it) { return it.type == Tool::Rect || it.type == Tool::Ellipse || it.type == Tool::Mosaic; }
 bool HasEnds(const Item& it) { return it.type == Tool::Line || it.type == Tool::Arrow; }
 bool IsStroke(const Item& it) { return it.type == Tool::Pen || it.type == Tool::Marker; }
 
@@ -69,15 +69,47 @@ float Distance(D2D1_POINT_2F p, D2D1_POINT_2F a, D2D1_POINT_2F b) {
     return std::hypot(p.x - (a.x + dx * t), p.y - (a.y + dy * t));
 }
 
+// Covers every pixel the box touches: a half covered pixel would let the original shine through.
+void DrawMosaic(const Gfx& gfx, ID2D1RenderTarget* rt, ID2D1SolidColorBrush* brush, const Item& it) {
+    if (!gfx.pixels) return;
+    const D2D1_RECT_F b = Box(it);
+    const D2D1_RECT_F r{ std::max(std::floor(b.left), 0.0f), std::max(std::floor(b.top), 0.0f),
+        std::min(std::ceil(b.right), static_cast<float>(gfx.pixels->Width())),
+        std::min(std::ceil(b.bottom), static_cast<float>(gfx.pixels->Height())) };
+    if (r.left >= r.right || r.top >= r.bottom) return;
+    const int size = std::max(2, static_cast<int>(std::lround(it.size)));
+    ComPtr<ID2D1Bitmap> bmp;
+    D2D1_RECT_F dst{};
+    if (const Pixels::Blocks* blocks = gfx.pixels->Get(size)) {
+        const int x0 = static_cast<int>(r.left) / size, y0 = static_cast<int>(r.top) / size;
+        const int x1 = (static_cast<int>(r.right) - 1) / size + 1, y1 = (static_cast<int>(r.bottom) - 1) / size + 1;
+        rt->CreateBitmap(D2D1::SizeU(x1 - x0, y1 - y0), &blocks->px[static_cast<size_t>(y0) * blocks->w + x0], blocks->w * 4,
+            D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.0f, 96.0f), &bmp);
+        dst = { static_cast<float>(x0 * size), static_cast<float>(y0 * size), static_cast<float>(x1 * size), static_cast<float>(y1 * size) };
+    }
+    if (!bmp) {  // never leave visible what was meant to be hidden
+        brush->SetColor(D2D1::ColorF(0x808080));
+        rt->FillRectangle(r, brush);
+        return;
+    }
+    rt->PushAxisAlignedClip(r, D2D1_ANTIALIAS_MODE_ALIASED);
+    rt->DrawBitmap(bmp.Get(), dst, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
+    rt->PopAxisAlignedClip();
+}
+
 bool Inside(const D2D1_RECT_F& r, D2D1_POINT_2F p) { return p.x >= r.left && p.x <= r.right && p.y >= r.top && p.y <= r.bottom; }
 
 bool OnOutline(const Gfx& gfx, const Item& it, D2D1_POINT_2F p, float tol) {
-    const float d = tol + (it.type == Tool::Text || it.type == Tool::Number ? 0 : it.size / 2);
+    const float d = tol + (it.type == Tool::Text || it.type == Tool::Number || it.type == Tool::Mosaic ? 0 : it.size / 2);
     if (IsStroke(it) || HasEnds(it)) {
         if (it.pts.size() == 1) return std::hypot(p.x - it.pts[0].x, p.y - it.pts[0].y) <= d;
         for (size_t i = 1; i < it.pts.size(); ++i)
             if (Distance(p, it.pts[i - 1], it.pts[i]) <= d) return true;
         return false;
+    }
+    if (it.type == Tool::Mosaic) {  // solid, unlike the other boxes
+        const D2D1_RECT_F r = Box(it);
+        return Inside({ r.left - tol, r.top - tol, r.right + tol, r.bottom + tol }, p);
     }
     if (it.type == Tool::Rect) {
         const D2D1_RECT_F r = Box(it);
@@ -139,6 +171,59 @@ void Doc::Redo() {
 }
 
 // ---------------------------------------------------------------------------
+// Pixels
+// ---------------------------------------------------------------------------
+void Pixels::SetImage(IWICBitmap* image) {
+    if (image == image_.Get()) return;
+    image_ = image;
+    cache_.clear();
+    if (!image || FAILED(image->GetSize(&w_, &h_))) w_ = h_ = 0;
+}
+
+const Pixels::Blocks* Pixels::Get(int size) {
+    const auto found = cache_.find(size);
+    if (found != cache_.end()) return &found->second;
+    if (!image_ || !w_ || !h_) return nullptr;
+    const WICRect all{ 0, 0, static_cast<INT>(w_), static_cast<INT>(h_) };
+    ComPtr<IWICBitmapLock> lock;
+    UINT stride = 0, bytes = 0;
+    BYTE* data = nullptr;
+    if (FAILED(image_->Lock(&all, WICBitmapLockRead, &lock)) || FAILED(lock->GetStride(&stride)) ||
+        FAILED(lock->GetDataPointer(&bytes, &data)) || !data)
+        return nullptr;
+
+    Blocks b;
+    b.size = size;
+    b.w = static_cast<int>((w_ + size - 1) / size);
+    b.h = static_cast<int>((h_ + size - 1) / size);
+    b.px.resize(static_cast<size_t>(b.w) * b.h);
+    struct Sum { uint64_t c[4]; };
+    std::vector<Sum> row(b.w);
+    for (int by = 0; by < b.h; ++by) {
+        std::fill(row.begin(), row.end(), Sum{});
+        const UINT yEnd = std::min(h_, static_cast<UINT>((by + 1) * size));
+        for (UINT y = by * size; y < yEnd; ++y) {
+            const BYTE* p = data + static_cast<size_t>(y) * stride;
+            for (int bx = 0; bx < b.w; ++bx) {
+                Sum& s = row[bx];
+                const UINT xEnd = std::min(w_, static_cast<UINT>((bx + 1) * size));
+                for (UINT x = bx * size; x < xEnd; ++x, p += 4)
+                    for (int i = 0; i < 4; ++i) s.c[i] += p[i];
+            }
+        }
+        for (int bx = 0; bx < b.w; ++bx) {
+            // Blocks are opaque (colour without the alpha), or the original would show through them.
+            // Completely transparent ones become grey: text added there earlier must be hidden too.
+            const uint64_t* c = row[bx].c;
+            uint32_t v = c[3] ? 0xFF000000 : 0xFFC0C0C0;
+            for (int i = 0; c[3] && i < 3; ++i) v |= static_cast<uint32_t>(std::min<uint64_t>(255, (c[i] * 255 + c[3] / 2) / c[3])) << (i * 8);
+            b.px[static_cast<size_t>(by) * b.w + bx] = v;
+        }
+    }
+    return &(cache_[size] = std::move(b));
+}
+
+// ---------------------------------------------------------------------------
 // Drawing
 // ---------------------------------------------------------------------------
 void Draw(const Gfx& gfx, ID2D1RenderTarget* rt, ID2D1SolidColorBrush* brush, const Item& it) {
@@ -184,6 +269,9 @@ void Draw(const Gfx& gfx, ID2D1RenderTarget* rt, ID2D1SolidColorBrush* brush, co
         if (auto l = Layout(gfx, s, it.size * (s.size() > 2 ? 0.42f : 0.58f), true)) rt->DrawTextLayout(it.pts[0], l.Get(), brush);
         break;
     }
+    case Tool::Mosaic:
+        DrawMosaic(gfx, rt, brush, it);
+        break;
     default:
         break;
     }
@@ -208,7 +296,7 @@ D2D1_RECT_F Bounds(const Gfx& gfx, const Item& it) {
         r.left = std::min(r.left, p.x); r.top = std::min(r.top, p.y);
         r.right = std::max(r.right, p.x); r.bottom = std::max(r.bottom, p.y);
     }
-    const float m = it.size / 2;
+    const float m = it.type == Tool::Mosaic ? 0 : it.size / 2;
     return { r.left - m, r.top - m, r.right + m, r.bottom + m };
 }
 
